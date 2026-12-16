@@ -130,11 +130,12 @@ jobs:
 
   scheduled-sdk-check:
     name: scheduled test against latest soroban-sdk
-    # Runs weekly against whatever soroban-sdk version crates.io currently
-    # considers latest, independent of the pinned version in Cargo.toml, so a
-    # breaking upstream release is caught before a contributor hits it in a
-    # PR. Also runnable on demand from the Actions tab.
-    if: github.event_name != 'pull_request'
+    # Runs weekly on schedule and on demand via workflow_dispatch against
+    # whatever soroban-sdk version crates.io currently considers latest,
+    # independent of the pinned version in Cargo.toml, so a breaking upstream
+    # release is caught before a contributor hits it in a PR without running on
+    # pull_request or main push merges.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
