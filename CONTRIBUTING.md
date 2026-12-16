@@ -44,11 +44,13 @@ framework, anything requiring network access at test time.
   for both published crates; the `docs` workflow fails any PR where it,
   either crate's `repository.workspace` inheritance, or the changelog's
   release links drift from the canonical repository URL.
-- CI also runs a scheduled job weekly against whatever `soroban-sdk` version
-  is currently latest on crates.io (independent of the pinned version in
-  `Cargo.toml`), so a breaking upstream release is caught before it shows up
-  in a contributor's PR. It opens an issue automatically if it fails; it
-  never blocks a PR.
+- CI also runs a `scheduled-sdk-check` job weekly on `schedule` (and manually
+  via `workflow_dispatch`) against whatever `soroban-sdk` version is currently
+  latest on crates.io (independent of the pinned version in `Cargo.toml`), so
+  a breaking upstream release is caught before it shows up in a contributor's
+  PR. Because it uses an explicit `schedule` / `workflow_dispatch` event
+  allowlist, it never runs on `pull_request` or `push` merges to `main`, and
+  opens an issue automatically if a scheduled or manual run fails.
 - Every PR that changes user-facing behavior adds an entry to
   `CHANGELOG.md` under `## [Unreleased]` (see ["How to add an
   entry"](CHANGELOG.md#how-to-add-an-entry)). A PR that removes or renames a
