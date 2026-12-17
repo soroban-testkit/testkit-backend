@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -205,6 +205,9 @@ pub struct AuditArgs {
     /// spelling no matter how it was spelled on the command line.
     #[arg(value_name = "PATH", default_value = ".", global = true)]
     path: PathBuf,
+    /// Virtual workspace-relative filename to use for stdin findings.
+    #[arg(long, value_name = "PATH", global = true)]
+    stdin_path: Option<PathBuf>,
     /// Exit non-zero if any findings are reported. Inputs that fail to read
     /// or parse always exit non-zero, with or without this flag, so `--strict`
     /// never changes that rule.
@@ -493,6 +496,16 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
         }
     }
     let stdin = args.path == Path::new("-");
+    if args.stdin_path.is_some() && !stdin {
+        return Err(CliError(
+            "--stdin-path is only valid when the audit path is `-`".into(),
+        ));
+    }
+    let stdin_path = args
+        .stdin_path
+        .as_deref()
+        .map(validate_virtual_stdin_path)
+        .transpose()?;
     let mut parse_warnings = Vec::new();
     let mut scanned_files = 0usize;
     let mut skipped_files = 0usize;
@@ -614,7 +627,9 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
     if stdin {
         let source = read_stdin_source(std::io::stdin())?;
         match audit_source(
-            Path::new("<stdin>"),
+            stdin_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new("<stdin>")),
             &source,
             &mut findings,
             &config,
@@ -3089,13 +3104,57 @@ fn write_baseline_file(
             target.display()
         ))
     })?;
-    fs::write(target, format!("{json}\n")).map_err(|err| {
-        CliError(format!(
-            "failed to write baseline file {}: {err}; check path permissions",
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("baseline.json");
+    let temporary = target.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(format!("{json}\n").as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, target)
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(CliError(format!(
+            "failed to atomically write baseline file {}: {err}; check path permissions",
             target.display()
-        ))
-    })?;
+        )));
+    }
     Ok(entries)
+}
+
+fn validate_virtual_stdin_path(path: &Path) -> Result<PathBuf, CliError> {
+    if path.is_absolute() || path.as_os_str().is_empty() {
+        return Err(CliError(
+            "--stdin-path must be a non-empty workspace-relative path".into(),
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(CliError(
+                        "--stdin-path must stay within the workspace".into(),
+                    ));
+                }
+            }
+            std::path::Component::Normal(value) => normalized.push(value),
+            _ => return Err(CliError("--stdin-path must be workspace-relative".into())),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(CliError(
+            "--stdin-path must name a virtual source file".into(),
+        ));
+    }
+    Ok(normalized)
 }
 
 /// The one canonical ordering for findings: file, then line, then rule,
@@ -6074,5 +6133,15 @@ mod tests {
         assert_eq!(loaded, written);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn virtual_stdin_paths_are_relative_and_normalized() {
+        assert_eq!(
+            validate_virtual_stdin_path(Path::new("src/../editor.rs")).unwrap(),
+            PathBuf::from("editor.rs")
+        );
+        assert!(validate_virtual_stdin_path(Path::new("../editor.rs")).is_err());
+        assert!(validate_virtual_stdin_path(Path::new("/tmp/editor.rs")).is_err());
     }
 }

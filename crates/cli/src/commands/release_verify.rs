@@ -196,34 +196,29 @@ fn extract_workspace_version(manifest: &str) -> Result<String, CliError> {
 /// `[workspace.dependencies]` section. Returns an error if absent — the
 /// compatibility matrix check depends on it.
 fn extract_sdk_pin(manifest: &str) -> Result<String, CliError> {
-    // Look for a line like `soroban-sdk = "27.0.6"` or
-    // `soroban-sdk = { version = "27.0.6", ... }` under
-    // [workspace.dependencies]. The first match is the pin.
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("soroban-sdk") {
-            // Skip the `=` and surrounding whitespace.
-            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-            // Plain string form: soroban-sdk = "27.0.6"
-            if let Some(v) = rest.strip_prefix('"').and_then(|s| s.split('"').next()) {
-                if !v.is_empty() {
-                    return Ok(v.to_owned());
-                }
-            }
-            // Table form: soroban-sdk = { version = "27.0.6", ... }
-            if let Some(table) = rest.strip_prefix('{') {
-                if let Some(end) = table.find('}') {
-                    let inner = &table[..end];
-                    if let Some(v) = first_matching_line_value(inner, "version") {
-                        return Ok(v);
-                    }
-                }
-            }
-        }
-    }
-    Err(CliError(
-        "Cargo.toml has no soroban-sdk pin under [workspace.dependencies]; the compatibility matrix check requires it.".into(),
-    ))
+    let value: toml::Value = manifest.parse().map_err(|err| {
+        CliError(format!(
+            "Cargo.toml cannot be parsed while reading soroban-sdk: {err}"
+        ))
+    })?;
+    let dependency = value
+        .get("workspace")
+        .and_then(|value| value.get("dependencies"))
+        .and_then(|value| value.get("soroban-sdk"));
+    let version = match dependency {
+        Some(toml::Value::String(version)) if !version.is_empty() => Some(version.clone()),
+        Some(toml::Value::Table(table)) => table
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    version.ok_or_else(|| {
+        CliError(
+            "Cargo.toml has no soroban-sdk pin under [workspace.dependencies]; the compatibility matrix check requires it.".into(),
+        )
+    })
 }
 
 /// Find the first `key = "value"` line in `text` and return the value.
@@ -314,7 +309,14 @@ fn check_crate_version(crate_rel: &str, manifest: &str, expected: &str) -> Vec<F
 /// hardcoded value here would drift from the workspace on the next edit.
 fn check_crate_inherits(crate_rel: &str, manifest: &str, field: &str) -> Vec<Finding> {
     let inherits = format!("{field}.workspace = true");
-    if manifest.contains(&inherits) || manifest.contains(&inherits.replace(' ', "")) {
+    let inherited = manifest
+        .parse::<toml::Value>()
+        .ok()
+        .and_then(|value| value.get("package").cloned())
+        .and_then(|package| package.get(field).cloned())
+        .and_then(|value| value.get("workspace").and_then(toml::Value::as_bool))
+        .unwrap_or(false);
+    if inherited {
         return Vec::new();
     }
     vec![format!(
@@ -376,9 +378,10 @@ fn check_compatibility_lists_sdk(compatibility: &str, sdk_pin: &str) -> Vec<Find
     }
 
     // Also check for versions with unreleased suffix or similar markers
-    if current_section.contains(&format!("{sdk_pin} (")) ||
-       current_section.contains(&format!("{sdk_pin}\n")) ||
-       current_section.contains(&format!("{sdk_pin} |")) {
+    if current_section.contains(&format!("{sdk_pin} ("))
+        || current_section.contains(&format!("{sdk_pin}\n"))
+        || current_section.contains(&format!("{sdk_pin} |"))
+    {
         // These might be valid matches in table rows
         for line in current_section.lines() {
             let trimmed = line.trim();
@@ -471,6 +474,15 @@ soroban-sdk = { version = \"27.0.6\", features = [\"testutils\"] }
     }
 
     #[test]
+    fn extracts_sdk_pin_when_table_fields_are_reordered() {
+        let manifest = "\
+[workspace.dependencies]
+soroban-sdk = { features = [\"testutils\"], version = \"27.0.6\" }
+";
+        assert_eq!(extract_sdk_pin(manifest).unwrap(), "27.0.6");
+    }
+
+    #[test]
     fn strip_leading_v_handles_both_forms() {
         assert_eq!(strip_leading_v("v0.1.0"), "0.1.0");
         assert_eq!(strip_leading_v("0.1.0"), "0.1.0");
@@ -495,6 +507,17 @@ soroban-sdk = { version = \"27.0.6\", features = [\"testutils\"] }
         let findings = check_crate_inherits("crates/cli", CLI_MANIFEST_WRONG, "repository");
         assert_eq!(findings.len(), 1);
         assert!(findings[0].contains("repository.workspace = true"));
+    }
+
+    #[test]
+    fn crate_inherits_ignores_comments_and_accepts_inline_tables() {
+        let commented = "[package]\n# license.workspace = true\n";
+        assert_eq!(
+            check_crate_inherits("crates/cli", commented, "license").len(),
+            1
+        );
+        let inline = "[package]\nlicense = { workspace = true }\n";
+        assert!(check_crate_inherits("crates/cli", inline, "license").is_empty());
     }
 
     #[test]
