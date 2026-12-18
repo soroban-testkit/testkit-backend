@@ -740,8 +740,16 @@ impl TestEnv {
     ///
     /// On exit — normal return or panic — the complete entry snapshot
     /// (timestamp, sequence number, and every other recorded ledger field)
-    /// is written back, so the newer pre-scope position is restored
-    /// intact and nothing the scope touched leaks out.
+    /// is written back, so the **ledger clock** is restored exactly as it
+    /// was before the scope.
+    ///
+    /// # Storage is not rolled back
+    ///
+    /// `at` only restores `LedgerInfo` (the clock fields). Contract storage
+    /// writes made inside the closure are **not** undone when the scope
+    /// exits: a key set during the scoped call remains set afterwards. If
+    /// you need a fully isolated evaluation, use a separate environment
+    /// built with [`TestEnv::clone_config`] or [`TestEnv::child_env_from_scenario`].
     ///
     /// # Example
     ///
@@ -752,7 +760,28 @@ impl TestEnv {
     /// let before = env.now();
     /// let observed = env.at(before + 1_000, || env.now());
     /// assert_eq!(observed, before + 1_000);
+    /// // The clock is back where it was.
     /// assert_eq!(env.now(), before);
+    /// ```
+    ///
+    /// Storage written inside the scope outlives the scope. If you deploy a
+    /// contract and call a method inside `at` that writes to contract storage,
+    /// that write persists after the scope exits. Only the ledger clock fields
+    /// (timestamp, sequence number, and other `LedgerInfo` values) are
+    /// restored. For fully isolated state, use a fresh environment built with
+    /// [`TestEnv::clone_config`] or [`TestEnv::child_env_from_scenario`] and
+    /// deploy the contract there instead.
+    ///
+    /// For fully isolated state, use a fresh environment:
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::with_seed(7);
+    /// let isolated = env.clone_config();
+    /// // `isolated` has the same seed and close interval, but a separate host
+    /// // with its own contract storage — no state is shared.
+    /// assert_ne!(env.env() as *const _, isolated.env() as *const _);
     /// ```
     pub fn at<T>(&self, timestamp: u64, f: impl FnOnce() -> T) -> T {
         let original = self.env().ledger().get();
