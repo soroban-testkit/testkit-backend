@@ -47,7 +47,6 @@ impl LedgerCheckpoint {
     pub fn timestamp(&self) -> u64 {
         self.info.timestamp
     }
-    pub fn info(&self) -> &soroban_sdk::testutils::LedgerInfo { &self.info }
 }
 
 /// Stellar's current observed average ledger close time, in seconds.
@@ -767,25 +766,6 @@ impl TestEnv {
             Ok(value) => value,
             Err(payload) => panic::resume_unwind(payload),
         }
-    }
-    pub fn assert_clock_unchanged<T>(&self, f: impl FnOnce() -> T) -> T {
-        let (before, out) = ((self.now(), self.sequence()), f());
-        assert_eq!((self.now(), self.sequence()), before, "ledger clock changed");
-        out
-    }
-    pub fn try_at<T>(&self, timestamp: u64, f: impl FnOnce() -> T) -> Result<T, TestkitError> {
-        let (info, iv) = (self.env().ledger().get(), i128::from(self.ledger_close_interval()));
-        let d = i128::from(timestamp) - i128::from(info.timestamp);
-        let seq = i128::from(info.sequence_number) + d.div_euclid(iv) + i128::from(d.rem_euclid(iv) > 0);
-        u32::try_from(seq).map_err(|_| TestkitError::Misuse(format!("scoped sequence {seq} outside u32 range")))?;
-        Ok(self.at(timestamp, f))
-    }
-    pub fn ledgers_until(&self, deadline: u64) -> Result<(u32, u64), TestkitError> {
-        let (now, iv) = (self.now(), self.ledger_close_interval());
-        let ledgers = deadline.saturating_sub(now).div_ceil(iv);
-        let count = u32::try_from(ledgers).ok().filter(|&n| self.sequence().checked_add(n).is_some()).ok_or_else(|| TestkitError::Misuse("deadline exceeds u32 ledger range".into()))?;
-        let ts = ledgers.checked_mul(iv).and_then(|d| now.checked_add(d)).ok_or_else(|| TestkitError::Misuse("deadline timestamp overflows u64".into()))?;
-        Ok((count, ts))
     }
 
     /// Shared implementation of every seconds-based `advance*` helper: move
