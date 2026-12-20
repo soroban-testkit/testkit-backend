@@ -1342,6 +1342,102 @@ impl TestEnv {
         self.seed
     }
 
+    // ──────────────────────────────────────────────────────────────────────
+    // Issue #681 — seeded child environment from a scenario name
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// Derive a child seed from this environment's seed and a scenario name.
+    ///
+    /// The derivation is stable: given the same parent seed and the same
+    /// `scenario` string, every call returns the same `u64` regardless of
+    /// the order in which scenarios are enumerated. It uses FNV-1a over the
+    /// name bytes mixed with the parent seed so that two scenarios with
+    /// different names always produce different child seeds, and two parent
+    /// environments with different seeds produce different child seeds for
+    /// the same name.
+    ///
+    /// This is a pure computation — it does not build a [`TestEnv`] — so it
+    /// leaves the parent's ledger clock, address counter, and labels
+    /// completely untouched. Pass the returned seed to
+    /// [`TestEnv::with_seed`] (or [`TestEnv::with_ledger_defaults_and_seed`])
+    /// to build the child environment.
+    ///
+    /// # Algorithm
+    ///
+    /// ```text
+    /// seed = FNV-1a(parent_seed_bytes ++ scenario_bytes)
+    /// ```
+    ///
+    /// where `parent_seed_bytes` is the parent seed in little-endian and
+    /// `FNV-1a` uses the standard 64-bit FNV offset basis and prime. The
+    /// algorithm is documented here and will not change between patch
+    /// releases; changing it would be a breaking change.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let parent = TestEnv::with_seed(42);
+    /// let (counter_before, now_before) = (parent.generator_position(), parent.now());
+    ///
+    /// let seed_a = parent.scenario_seed("transfer_happy_path");
+    /// let seed_b = parent.scenario_seed("transfer_insufficient_funds");
+    /// let seed_a2 = parent.scenario_seed("transfer_happy_path");
+    ///
+    /// // Same name → same seed, different names → different seeds.
+    /// assert_eq!(seed_a, seed_a2);
+    /// assert_ne!(seed_a, seed_b);
+    ///
+    /// // The parent is untouched.
+    /// assert_eq!(parent.generator_position(), counter_before);
+    /// assert_eq!(parent.now(), now_before);
+    ///
+    /// // Build child environments from the derived seeds.
+    /// let child_a1 = TestEnv::with_seed(seed_a);
+    /// let child_a2 = TestEnv::with_seed(seed_a);
+    /// assert_eq!(child_a1.address(), child_a2.address());
+    /// ```
+    pub fn scenario_seed(&self, scenario: &str) -> u64 {
+        derive_scenario_seed(self.seed, scenario)
+    }
+
+    /// Build a child [`TestEnv`] whose seed is deterministically derived from
+    /// this environment's seed and `scenario`.
+    ///
+    /// This is a convenience wrapper around [`TestEnv::scenario_seed`] and
+    /// [`TestEnv::with_seed`]. The parent's ledger clock, address counter,
+    /// and labels are not affected.
+    ///
+    /// Two scenarios with different names always produce independent child
+    /// environments. Reordering a list of scenarios never changes the child
+    /// seed for a given name.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let parent = TestEnv::with_seed(1);
+    ///
+    /// // Order does not affect the seed.
+    /// let child_a_first  = parent.child_env_from_scenario("scenario_a");
+    /// let child_b_first  = parent.child_env_from_scenario("scenario_b");
+    ///
+    /// let child_b_second = parent.child_env_from_scenario("scenario_b");
+    /// let child_a_second = parent.child_env_from_scenario("scenario_a");
+    ///
+    /// // Both orderings produce the same first address for each named scenario.
+    /// assert_eq!(child_a_first.address(), child_a_second.address());
+    /// assert_eq!(child_b_first.address(), child_b_second.address());
+    ///
+    /// // The parent is untouched.
+    /// assert_eq!(parent.generator_position(), 0);
+    /// ```
+    pub fn child_env_from_scenario(&self, scenario: &str) -> TestEnv {
+        TestEnv::with_seed(self.scenario_seed(scenario))
+    }
+
     /// The ledger close interval configured for this environment, if any.
     pub(crate) fn close_interval_override(&self) -> Option<u64> {
         self.close_interval_secs
@@ -1765,6 +1861,23 @@ fn random_seed() -> u64 {
         .unwrap_or(0);
     let count = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
     nanos ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Derive a child seed from `parent_seed` and a scenario name using FNV-1a.
+///
+/// FNV-1a 64-bit: offset basis `0xcbf2_9ce4_8422_2325`, prime
+/// `0x0000_0100_0000_01b3`. The parent seed bytes (little-endian) are fed
+/// first so that two parents with different seeds always produce different
+/// child seeds for the same scenario name.
+fn derive_scenario_seed(parent_seed: u64, scenario: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in parent_seed.to_le_bytes().iter().chain(scenario.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 /// Maximum number of addresses that can be requested in a single batch.

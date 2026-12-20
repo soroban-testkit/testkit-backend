@@ -470,6 +470,110 @@ impl TestkitError {
         source_chain(self)
     }
 
+    // ──────────────────────────────────────────────────────────────────────
+    // Issue #682 — borrowed root-cause accessor
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// Walk any [`TestkitError::Context`] wrappers and return a reference to
+    /// the innermost `TestkitError` leaf — the one that is not a `Context`.
+    ///
+    /// This lets callers match the original error variant directly without
+    /// unwrapping or downcasting through `source` chains.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestkitError;
+    ///
+    /// // Leaf: root_cause is self.
+    /// let leaf = TestkitError::assertion_failed("bad balance");
+    /// assert!(std::ptr::eq(leaf.root_cause(), &leaf));
+    ///
+    /// // Wrapped twice: root_cause skips both Context layers.
+    /// let wrapped = TestkitError::assertion_failed("bad balance")
+    ///     .with_context("checking token")
+    ///     .with_context("running scenario");
+    /// assert!(wrapped.root_cause().is_assertion_failed());
+    /// assert_eq!(wrapped.root_cause().message(), "bad balance");
+    /// assert_eq!(wrapped.root_cause().code(), "TESTKIT_ASSERTION_FAILED");
+    /// assert_eq!(wrapped.root_cause().to_string(), "assertion failed: bad balance");
+    /// ```
+    pub fn root_cause(&self) -> &TestkitError {
+        let mut current = self;
+        while let TestkitError::Context { source, .. } = current {
+            current = source.as_ref();
+        }
+        current
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Issue #683 — lazy assertion helpers
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// Assert that a condition holds, using a closure to build the failure
+    /// message only when the condition is false.
+    ///
+    /// This is the lazy counterpart to [`TestkitError::ensure`]: the closure
+    /// is never called when `condition` is `true`, so formatting a large or
+    /// expensive diagnostic string costs nothing on the success path.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestkitError;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// let calls = AtomicUsize::new(0);
+    /// let make_msg = || { calls.fetch_add(1, Ordering::SeqCst); "unexpected state".to_string() };
+    ///
+    /// // Success: closure is not called.
+    /// assert!(TestkitError::ensure_lazy(true, make_msg).is_ok());
+    /// assert_eq!(calls.load(Ordering::SeqCst), 0);
+    ///
+    /// // Failure: closure is called exactly once.
+    /// assert!(TestkitError::ensure_lazy(false, make_msg).is_err());
+    /// assert_eq!(calls.load(Ordering::SeqCst), 1);
+    /// ```
+    pub fn ensure_lazy(condition: bool, msg: impl FnOnce() -> String) -> Result<(), Self> {
+        if condition {
+            Ok(())
+        } else {
+            Err(Self::AssertionFailed(msg()))
+        }
+    }
+
+    /// Validate a precondition, using a closure to build the failure message
+    /// only when the condition is false.
+    ///
+    /// This is the lazy counterpart to [`TestkitError::require`]: the closure
+    /// is never called when `condition` is `true`, so formatting a large or
+    /// expensive diagnostic string costs nothing on the success path.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestkitError;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// let calls = AtomicUsize::new(0);
+    /// let make_msg = || { calls.fetch_add(1, Ordering::SeqCst); "invalid param".to_string() };
+    ///
+    /// // Success: closure is not called.
+    /// assert!(TestkitError::require_lazy(true, make_msg).is_ok());
+    /// assert_eq!(calls.load(Ordering::SeqCst), 0);
+    ///
+    /// // Failure: closure is called exactly once.
+    /// assert!(TestkitError::require_lazy(false, make_msg).is_err());
+    /// assert_eq!(calls.load(Ordering::SeqCst), 1);
+    /// ```
+    pub fn require_lazy(condition: bool, msg: impl FnOnce() -> String) -> Result<(), Self> {
+        if condition {
+            Ok(())
+        } else {
+            Err(Self::Misuse(msg()))
+        }
+    }
+
     /// Attach deterministic environment metadata to this error's context.
     ///
     /// Preserves the underlying error as the standard source while formatting
