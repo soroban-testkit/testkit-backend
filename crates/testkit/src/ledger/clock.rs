@@ -47,6 +47,7 @@ impl LedgerCheckpoint {
     pub fn timestamp(&self) -> u64 {
         self.info.timestamp
     }
+    pub fn info(&self) -> &soroban_sdk::testutils::LedgerInfo { &self.info }
 }
 
 /// Stellar's current observed average ledger close time, in seconds.
@@ -198,6 +199,11 @@ impl TestEnv {
     /// time-to-live parameters) is written back exactly as it was when
     /// [`TestEnv::checkpoint`] was called.
     ///
+    /// A checkpoint stores only [`soroban_sdk::testutils::LedgerInfo`]. It does
+    /// **not** capture the environment's close-interval configuration, so a
+    /// checkpoint taken in one environment can be restored into another and the
+    /// receiving environment keeps its own [`TestEnv::ledger_close_interval`].
+    ///
     /// Unlike [`TestEnv::warp_to`], this may move the clock **backwards**:
     /// that is the whole point of a checkpoint. Restoring is total — it
     /// never panics and cannot fail, because a [`LedgerCheckpoint`] can only
@@ -319,6 +325,13 @@ impl TestEnv {
     /// Only whole seconds are applied; any sub-second part of `duration` is
     /// ignored, because ledger timestamps are whole unix seconds.
     ///
+    /// Sequence advance uses `ceil(seconds / interval)` **per call**. Because of
+    /// this rounding, splitting the same total duration across multiple calls can
+    /// produce a larger final sequence than a single call (the timestamps end up
+    /// identical, but each partial call may round up independently). When you need
+    /// a deterministic sequence for a total duration, advance once; use
+    /// [`TestEnv::preview_advance`] to inspect the result without mutating state.
+    ///
     /// # Panics
     ///
     /// Panics with a [`TestkitError::Misuse`] if the advance would overflow
@@ -368,6 +381,66 @@ impl TestEnv {
     /// ```
     pub fn try_advance(&self, duration: Duration) -> Result<(), TestkitError> {
         self.try_advance_secs(duration.as_secs())
+    }
+
+    /// Preview the ledger position after advancing by a wall-clock duration,
+    /// without mutating the environment.
+    ///
+    /// This applies the same whole-second, close-interval mapping as
+    /// [`TestEnv::advance`]: sub-second parts are ignored and the sequence
+    /// advances by `ceil(seconds / interval)`. The returned checkpoint captures
+    /// the resulting ledger clock position and can be inspected or compared.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::Misuse`] if the advance would overflow
+    /// ledger arithmetic, matching [`TestEnv::advance`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    /// use std::time::Duration;
+    ///
+    /// let env = TestEnv::new();
+    /// let before = (env.now(), env.sequence());
+    /// let projected = env.preview_advance(Duration::from_secs(7));
+    /// assert_eq!((projected.timestamp(), projected.sequence()), (7, 2));
+    /// assert_eq!((env.now(), env.sequence()), before); // unchanged
+    /// ```
+    pub fn preview_advance(&self, duration: Duration) -> LedgerCheckpoint {
+        match self.try_preview_advance(duration) {
+            Ok(checkpoint) => checkpoint,
+            Err(e) => panic!("{}", e),
+        }
+    }
+
+    /// Attempt to preview the ledger position after advancing by a wall-clock
+    /// duration, without mutating the environment.
+    ///
+    /// This is the checked, non-panicking counterpart to
+    /// [`TestEnv::preview_advance`]. It uses the same arithmetic as
+    /// [`TestEnv::try_advance`], so success and overflow cases match exactly.
+    /// On both success and error the ledger is left unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    /// use std::time::Duration;
+    ///
+    /// let env = TestEnv::new();
+    /// let before = (env.now(), env.sequence());
+    /// let projected = env.try_preview_advance(Duration::from_secs(0)).unwrap();
+    /// assert_eq!((projected.timestamp(), projected.sequence()), before);
+    /// assert_eq!((env.now(), env.sequence()), before);
+    /// ```
+    pub fn try_preview_advance(&self, duration: Duration) -> Result<LedgerCheckpoint, TestkitError> {
+        let (timestamp, sequence) = self.project_advance_secs(duration.as_secs())?;
+        let mut info = self.env().ledger().get();
+        info.timestamp = timestamp;
+        info.sequence_number = sequence;
+        Ok(LedgerCheckpoint { info })
     }
 
     /// Advance the ledger clock by `minutes` minutes (60 seconds each).
@@ -630,6 +703,12 @@ impl TestEnv {
 
     /// Attempt to advance the ledger clock to the next close time.
     ///
+    /// The next boundary is computed from the absolute timestamp origin using
+    /// `timestamp % interval` (not from the environment's starting position).
+    /// That means a non-zero starting timestamp may land on the next multiple of
+    /// the interval relative to the unix epoch, not merely "one interval after
+    /// now".
+    ///
     /// Returns the number of seconds advanced, or a [`TestkitError::Misuse`]
     /// if the advance would overflow ledger arithmetic. The clock is left
     /// unchanged on error.
@@ -739,8 +818,16 @@ impl TestEnv {
     ///
     /// On exit — normal return or panic — the complete entry snapshot
     /// (timestamp, sequence number, and every other recorded ledger field)
-    /// is written back, so the newer pre-scope position is restored
-    /// intact and nothing the scope touched leaks out.
+    /// is written back, so the **ledger clock** is restored exactly as it
+    /// was before the scope.
+    ///
+    /// # Storage is not rolled back
+    ///
+    /// `at` only restores `LedgerInfo` (the clock fields). Contract storage
+    /// writes made inside the closure are **not** undone when the scope
+    /// exits: a key set during the scoped call remains set afterwards. If
+    /// you need a fully isolated evaluation, use a separate environment
+    /// built with [`TestEnv::clone_config`] or [`TestEnv::child_env_from_scenario`].
     ///
     /// # Example
     ///
@@ -751,7 +838,28 @@ impl TestEnv {
     /// let before = env.now();
     /// let observed = env.at(before + 1_000, || env.now());
     /// assert_eq!(observed, before + 1_000);
+    /// // The clock is back where it was.
     /// assert_eq!(env.now(), before);
+    /// ```
+    ///
+    /// Storage written inside the scope outlives the scope. If you deploy a
+    /// contract and call a method inside `at` that writes to contract storage,
+    /// that write persists after the scope exits. Only the ledger clock fields
+    /// (timestamp, sequence number, and other `LedgerInfo` values) are
+    /// restored. For fully isolated state, use a fresh environment built with
+    /// [`TestEnv::clone_config`] or [`TestEnv::child_env_from_scenario`] and
+    /// deploy the contract there instead.
+    ///
+    /// For fully isolated state, use a fresh environment:
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::with_seed(7);
+    /// let isolated = env.clone_config();
+    /// // `isolated` has the same seed and close interval, but a separate host
+    /// // with its own contract storage — no state is shared.
+    /// assert_ne!(env.env() as *const _, isolated.env() as *const _);
     /// ```
     pub fn at<T>(&self, timestamp: u64, f: impl FnOnce() -> T) -> T {
         let original = self.env().ledger().get();
@@ -767,14 +875,30 @@ impl TestEnv {
             Err(payload) => panic::resume_unwind(payload),
         }
     }
+    pub fn assert_clock_unchanged<T>(&self, f: impl FnOnce() -> T) -> T {
+        let (before, out) = ((self.now(), self.sequence()), f());
+        assert_eq!((self.now(), self.sequence()), before, "ledger clock changed");
+        out
+    }
+    pub fn try_at<T>(&self, timestamp: u64, f: impl FnOnce() -> T) -> Result<T, TestkitError> {
+        let (info, iv) = (self.env().ledger().get(), i128::from(self.ledger_close_interval()));
+        let d = i128::from(timestamp) - i128::from(info.timestamp);
+        let seq = i128::from(info.sequence_number) + d.div_euclid(iv) + i128::from(d.rem_euclid(iv) > 0);
+        u32::try_from(seq).map_err(|_| TestkitError::Misuse(format!("scoped sequence {seq} outside u32 range")))?;
+        Ok(self.at(timestamp, f))
+    }
+    pub fn ledgers_until(&self, deadline: u64) -> Result<(u32, u64), TestkitError> {
+        let (now, iv) = (self.now(), self.ledger_close_interval());
+        let ledgers = deadline.saturating_sub(now).div_ceil(iv);
+        let count = u32::try_from(ledgers).ok().filter(|&n| self.sequence().checked_add(n).is_some()).ok_or_else(|| TestkitError::Misuse("deadline exceeds u32 ledger range".into()))?;
+        let ts = ledgers.checked_mul(iv).and_then(|d| now.checked_add(d)).ok_or_else(|| TestkitError::Misuse("deadline timestamp overflows u64".into()))?;
+        Ok((count, ts))
+    }
 
-    /// Shared implementation of every seconds-based `advance*` helper: move
-    /// the timestamp forward by `secs` and the sequence by the matching
-    /// ledger count for this environment's close interval.
-    ///
-    /// Both new values are computed with overflow checks before either is
-    /// written, so a rejected advance leaves the clock untouched.
-    fn try_advance_secs(&self, secs: u64) -> Result<(), TestkitError> {
+    /// Compute the `(timestamp, sequence)` position after advancing by `secs`,
+    /// using the same mapping as [`Self::try_advance_secs`], without mutating
+    /// the ledger.
+    fn project_advance_secs(&self, secs: u64) -> Result<(u64, u32), TestkitError> {
         let info = self.env().ledger().get();
         let interval = self.ledger_close_interval();
         let ledgers = secs.div_ceil(interval);
@@ -798,6 +922,17 @@ impl TestEnv {
             ))
         })?;
 
+        Ok((timestamp, sequence))
+    }
+
+    /// Shared implementation of every seconds-based `advance*` helper: move
+    /// the timestamp forward by `secs` and the sequence by the matching
+    /// ledger count for this environment's close interval.
+    ///
+    /// Both new values are computed with overflow checks before either is
+    /// written, so a rejected advance leaves the clock untouched.
+    fn try_advance_secs(&self, secs: u64) -> Result<(), TestkitError> {
+        let (timestamp, sequence) = self.project_advance_secs(secs)?;
         self.env().ledger().set_timestamp(timestamp);
         self.env().ledger().set_sequence_number(sequence);
         Ok(())

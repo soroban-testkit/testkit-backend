@@ -5,6 +5,8 @@
 #   - `labels` is a string, not a list
 #   - body[0] and body[1] share the id `same`
 #   - body[2] is a dropdown with no options
+#   - body[3] is a dropdown with a whitespace-only option
+#   - body[4] is a checkbox field with an option missing a label
 name: ""
 labels: "bug"
 body:
@@ -20,3 +22,15 @@ body:
     id: pick
     attributes:
       label: Pick one
+  - type: dropdown
+    id: pick-blank
+    attributes:
+      label: Pick one, blankly
+      options:
+        - "   "
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirm
+      options:
+        - required: true

@@ -48,6 +48,28 @@ use crate::ttl::{
 // SdkTtlCapabilities
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Predicate that reports whether one named capability is supported.
+type CapabilityCheck = fn(&SdkTtlCapabilities) -> bool;
+
+/// Single source of truth for every capability name. Listing, checking and
+/// name validation all read this table, so names cannot drift apart.
+const CAPABILITY_CATALOG: &[(&str, CapabilityCheck)] = &[
+    ("ttl_inspection", SdkTtlCapabilities::ttl_inspection_supported as CapabilityCheck),
+    ("ttl_extension", SdkTtlCapabilities::ttl_extension_supported as CapabilityCheck),
+    ("persistent_archival", SdkTtlCapabilities::persistent_archival_supported as CapabilityCheck),
+    ("temporary_deletion", SdkTtlCapabilities::temporary_deletion_supported as CapabilityCheck),
+    ("contract_lifecycle", SdkTtlCapabilities::contract_lifecycle_supported as CapabilityCheck),
+    (
+        "state_archival_settings",
+        SdkTtlCapabilities::state_archival_settings_supported as CapabilityCheck,
+    ),
+    ("bulk_ttl_bump", SdkTtlCapabilities::bulk_ttl_bump_supported as CapabilityCheck),
+];
+
+fn is_known_capability(name: &str) -> bool {
+    CAPABILITY_CATALOG.iter().any(|(known, _)| *known == name)
+}
+
 /// A snapshot of which TTL and state-archival capabilities are available in
 /// a [`TestEnv`] at the time of the probe.
 ///
@@ -320,10 +342,7 @@ impl SdkTtlCapabilities {
     }
 
     /// Collect every capability name that is currently **not** supported into
-    /// a list of human-readable strings.
-    ///
-    /// Useful for diagnostic output when a test suite needs to document which
-    /// capabilities are absent, without asserting on any specific one.
+    /// a list of human-readable strings, in catalog order.
     ///
     /// Returns an empty `Vec` when all capabilities are supported.
     ///
@@ -341,33 +360,15 @@ impl SdkTtlCapabilities {
     /// );
     /// ```
     pub fn unsupported_capabilities(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if !self.ttl_inspection_supported() {
-            out.push("ttl_inspection");
-        }
-        if !self.ttl_extension_supported() {
-            out.push("ttl_extension");
-        }
-        if !self.persistent_archival_supported() {
-            out.push("persistent_archival");
-        }
-        if !self.temporary_deletion_supported() {
-            out.push("temporary_deletion");
-        }
-        if !self.contract_lifecycle_supported() {
-            out.push("contract_lifecycle");
-        }
-        if !self.state_archival_settings_supported() {
-            out.push("state_archival_settings");
-        }
-        if !self.bulk_ttl_bump_supported() {
-            out.push("bulk_ttl_bump");
-        }
-        out
+        CAPABILITY_CATALOG
+            .iter()
+            .filter(|(_, check)| !check(self))
+            .map(|(name, _)| *name)
+            .collect()
     }
 
     /// Collect every capability name that is currently supported into a list
-    /// of human-readable strings.
+    /// of human-readable strings, in catalog order.
     ///
     /// Useful for audit logging or CI diagnostics.
     ///
@@ -381,29 +382,63 @@ impl SdkTtlCapabilities {
     /// assert!(!supported.is_empty());
     /// ```
     pub fn supported_capabilities(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.ttl_inspection_supported() {
-            out.push("ttl_inspection");
+        CAPABILITY_CATALOG
+            .iter()
+            .filter(|(_, check)| check(self))
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    /// Compare this snapshot with `other` (for example, two protocol fixtures).
+    ///
+    /// This is a pure read: it never touches a ledger or contract state.
+    /// `gained` lists capabilities `other` supports and `self` does not;
+    /// `lost` is the reverse. `changed_settings` lists TTL configuration
+    /// values that differ, always in the same order. `self` is the "before".
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let caps = TestEnv::new().ttl_capabilities();
+    /// let diff = caps.compare_with(&caps);
+    /// assert!(diff.gained.is_empty() && diff.lost.is_empty());
+    /// assert!(diff.changed_settings.is_empty());
+    /// ```
+    pub fn compare_with(&self, other: &SdkTtlCapabilities) -> TtlCapabilityComparison {
+        let mut gained = Vec::new();
+        let mut lost = Vec::new();
+        for (name, check) in CAPABILITY_CATALOG {
+            match (check(self), check(other)) {
+                (false, true) => gained.push(*name),
+                (true, false) => lost.push(*name),
+                _ => {}
+            }
         }
-        if self.ttl_extension_supported() {
-            out.push("ttl_extension");
+        let settings = [
+            (
+                "min_persistent_entry_ttl",
+                self.min_persistent_entry_ttl,
+                other.min_persistent_entry_ttl,
+            ),
+            ("min_temp_entry_ttl", self.min_temp_entry_ttl, other.min_temp_entry_ttl),
+            ("max_entry_ttl", self.max_entry_ttl, other.max_entry_ttl),
+        ];
+        let changed_settings = settings
+            .into_iter()
+            .filter(|(_, before, after)| before != after)
+            .map(|(setting, before, after)| TtlSettingChange {
+                setting,
+                before,
+                after,
+            })
+            .collect();
+        TtlCapabilityComparison {
+            gained,
+            lost,
+            changed_settings,
         }
-        if self.persistent_archival_supported() {
-            out.push("persistent_archival");
-        }
-        if self.temporary_deletion_supported() {
-            out.push("temporary_deletion");
-        }
-        if self.contract_lifecycle_supported() {
-            out.push("contract_lifecycle");
-        }
-        if self.state_archival_settings_supported() {
-            out.push("state_archival_settings");
-        }
-        if self.bulk_ttl_bump_supported() {
-            out.push("bulk_ttl_bump");
-        }
-        out
     }
 }
 
@@ -424,6 +459,28 @@ impl fmt::Display for SdkTtlCapabilities {
             self.bulk_ttl_bump_supported(),
         )
     }
+}
+
+/// One TTL configuration value that differs between two snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtlSettingChange {
+    /// Name of the setting, for example `"min_persistent_entry_ttl"`.
+    pub setting: &'static str,
+    /// Value in the snapshot the comparison started from.
+    pub before: u32,
+    /// Value in the snapshot passed to `compare_with`.
+    pub after: u32,
+}
+
+/// Result of [`SdkTtlCapabilities::compare_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtlCapabilityComparison {
+    /// Capabilities the other snapshot supports and this one does not.
+    pub gained: Vec<&'static str>,
+    /// Capabilities this snapshot supports and the other one does not.
+    pub lost: Vec<&'static str>,
+    /// TTL configuration values that differ.
+    pub changed_settings: Vec<TtlSettingChange>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -530,63 +587,66 @@ impl TestEnv {
     /// ]);
     /// ```
     pub fn assert_ttl_capabilities(&self, required: &[&str]) {
+        if let Err(err) = self.check_ttl_capabilities(required) {
+            panic!("{err}");
+        }
+    }
+
+    /// Fallible counterpart of [`TestEnv::assert_ttl_capabilities`].
+    ///
+    /// Returns `Ok(())` when every requested capability is supported. An empty
+    /// requirement list always succeeds. Unknown names are reported first, as
+    /// [`crate::core::TestkitError::Misuse`] listing every unknown name in the
+    /// order requested, together with the full list of valid names. Otherwise
+    /// every missing capability is reported, in catalog order and at most once,
+    /// as [`crate::core::TestkitError::AssertionFailed`] together with the
+    /// active protocol version.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::new();
+    /// assert!(env.check_ttl_capabilities(&[]).is_ok());
+    /// assert!(env.check_ttl_capabilities(&["ttl_inspection"]).is_ok());
+    /// assert!(env.check_ttl_capabilities(&["not_a_capability"]).is_err());
+    /// ```
+    pub fn check_ttl_capabilities(
+        &self,
+        required: &[&str],
+    ) -> Result<(), crate::core::TestkitError> {
         use crate::core::TestkitError;
 
-        // Validate that every requested name is a known capability.
-        const KNOWN: &[&str] = &[
-            "ttl_inspection",
-            "ttl_extension",
-            "persistent_archival",
-            "temporary_deletion",
-            "contract_lifecycle",
-            "state_archival_settings",
-            "bulk_ttl_bump",
-        ];
-        let unknown: Vec<&&str> = required.iter().filter(|n| !KNOWN.contains(*n)).collect();
+        let unknown: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|name| !is_known_capability(name))
+            .collect();
         if !unknown.is_empty() {
-            panic!(
-                "{}",
-                TestkitError::Misuse(format!(
-                    "unknown TTL capability name(s): [{}]. Valid names are: [{}]",
-                    unknown
-                        .iter()
-                        .map(|n| n.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    KNOWN.join(", ")
-                ))
-            );
+            let valid: Vec<&str> = CAPABILITY_CATALOG.iter().map(|(name, _)| *name).collect();
+            return Err(TestkitError::Misuse(format!(
+                "unknown TTL capability name(s): [{}]. Valid names are: [{}]",
+                unknown.join(", "),
+                valid.join(", ")
+            )));
         }
 
         let caps = self.ttl_capabilities();
-        let missing: Vec<&&str> = required
-            .iter()
-            .filter(|&&name| !match name {
-                "ttl_inspection" => caps.ttl_inspection_supported(),
-                "ttl_extension" => caps.ttl_extension_supported(),
-                "persistent_archival" => caps.persistent_archival_supported(),
-                "temporary_deletion" => caps.temporary_deletion_supported(),
-                "contract_lifecycle" => caps.contract_lifecycle_supported(),
-                "state_archival_settings" => caps.state_archival_settings_supported(),
-                "bulk_ttl_bump" => caps.bulk_ttl_bump_supported(),
-                _ => unreachable!("already validated above"),
-            })
-            .collect();
-
-        if !missing.is_empty() {
-            panic!(
-                "{}",
-                TestkitError::AssertionFailed(format!(
-                    "environment (protocol {}) is missing required TTL capabilities: [{}]",
-                    caps.protocol_version(),
-                    missing
-                        .iter()
-                        .map(|n| n.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            );
+        let mut missing: Vec<&str> = Vec::new();
+        for (name, check) in CAPABILITY_CATALOG {
+            if required.contains(name) && !check(&caps) {
+                missing.push(*name);
+            }
         }
+        if !missing.is_empty() {
+            return Err(TestkitError::AssertionFailed(format!(
+                "environment (protocol {}) is missing required TTL capabilities: [{}]",
+                caps.protocol_version(),
+                missing.join(", ")
+            )));
+        }
+        Ok(())
     }
 }
 

@@ -140,6 +140,36 @@ impl<'a> AuthMatrix<'a> {
     pub fn csv_report(&self) -> String {
         self.to_csv()
     }
+
+    /// Build a read-only preview of the authorization policy grid without
+    /// executing any entry-point callbacks.
+    ///
+    /// Cells appear in the exact evaluation order of [`AuthMatrix::report`]:
+    /// entry-point registration order, then known-actor first-seen order.
+    pub fn preview(&self) -> PolicyPreview {
+        let known_actors = self.known_actors();
+        let mut cells = Vec::with_capacity(self.entry_points.len() * known_actors.len());
+        for entry in &self.entry_points {
+            for actor in &known_actors {
+                let expected_error = entry
+                    .expected_errors
+                    .iter()
+                    .find(|(address, _)| address == actor)
+                    .map(|(_, error)| error.clone());
+                cells.push(PlannedCell {
+                    entry_point: entry.name.clone(),
+                    actor: actor.clone(),
+                    role: self.role_name(actor).to_string(),
+                    allowed: entry.allowed.contains(actor),
+                    expected_error,
+                });
+            }
+        }
+        PolicyPreview {
+            cells,
+            known_actors,
+        }
+    }
     /// Register a privileged entry point: its name (for failure messages),
     /// the addresses permitted to call it, and a closure that attempts the
     /// call as a given caller, returning `Ok(())` if it succeeded and
@@ -486,6 +516,61 @@ fn panic_summary(payload: &(dyn std::any::Any + Send)) -> String {
         .or_else(|| payload.downcast_ref::<&str>().copied())
         .unwrap_or("non-string panic payload");
     message.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// One planned `(entry_point, actor)` check produced by [`AuthMatrix::preview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedCell {
+    /// Entry-point name as registered on the matrix.
+    pub entry_point: String,
+    /// Actor address that will be checked.
+    pub actor: Address,
+    /// Optional human-readable role attached via [`AuthMatrix::role`] (empty if unset).
+    pub role: String,
+    /// Whether this actor is expected to be permitted (`true`) or denied (`false`).
+    pub allowed: bool,
+    /// Optional expected error substring for denied calls.
+    pub expected_error: Option<String>,
+}
+
+/// Read-only authorization policy plan produced by [`AuthMatrix::preview`]
+/// without invoking any entry-point callbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPreview {
+    cells: Vec<PlannedCell>,
+    known_actors: Vec<Address>,
+}
+
+impl PolicyPreview {
+    /// All planned cells in exact evaluation order.
+    pub fn cells(&self) -> &[PlannedCell] {
+        &self.cells
+    }
+
+    /// Known actors that will be evaluated, in first-seen order.
+    pub fn known_actors(&self) -> &[Address] {
+        &self.known_actors
+    }
+
+    /// Number of planned cells expected to succeed.
+    pub fn permitted_count(&self) -> usize {
+        self.cells.iter().filter(|cell| cell.allowed).count()
+    }
+
+    /// Number of planned cells expected to be denied.
+    pub fn denied_count(&self) -> usize {
+        self.cells.iter().filter(|cell| !cell.allowed).count()
+    }
+
+    /// Total number of planned cells.
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Returns `true` when there are no planned cells.
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
 }
 
 /// What a matrix cell observed when its entry point was invoked.

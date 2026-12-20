@@ -259,6 +259,17 @@ impl ResourceBudget {
                     line_no + 1
                 )));
             };
+            if high.is_none()
+                && next.is_some()
+                && args.max_probes > 0
+                && probe_count >= args.max_probes
+            {
+                return Err(CliError(format!(
+                    "{function:?} reached --max-probes limit ({}) after {probe_count} probe(s); \
+                     highest verified {ramp} value is {last_ok}. raise --max-probes to continue",
+                    args.max_probes
+                )));
+            }
             match key.trim() {
                 "max_instructions" => {
                     max_instructions = Some(value.trim().parse::<u64>().map_err(|err| {
@@ -1139,12 +1150,23 @@ pub fn run(args: LimitsArgs) -> Result<(), CliError> {
             }
         };
         let wait = clock.probe_wait(probe_timeout);
-        let results = probe_batch(&self_exe, &args, &batch, wait);
+        let remaining_budget = if args.max_probes == 0 {
+            batch.len()
+        } else {
+            args.max_probes.saturating_sub(probe_count).min(batch.len())
+        };
+        let results = probe_batch(
+            &self_exe,
+            &args,
+            &function,
+            &ramp,
+            &effective_arg_values,
+            &batch,
+            remaining_budget,
+            wait,
+        );
         for (value, result) in batch.into_iter().zip(results) {
             probe_count += 1;
-            if args.max_probes > 0 && probe_count > args.max_probes {
-                break;
-            }
             let (outcome, stderr, duration_ms) = result?;
             clock.check_cut_short(
                 outcome,
@@ -1212,14 +1234,22 @@ pub fn run(args: LimitsArgs) -> Result<(), CliError> {
     let mut refinement_audit = None;
     if let Some(hi_start) = high {
         // Refinement is sequential: each midpoint depends on the previous result.
-        let mut probe = |value: u32| -> Result<ProbeOutcome, CliError> {
+        let mut probe = |value: u32| -> Result<Option<ProbeOutcome>, CliError> {
             if args.max_probes > 0 && probe_count >= args.max_probes {
-                return Ok(ProbeOutcome::Failed(ProbeFailureCategory::ExitFailure));
+                return Ok(None);
             }
             clock.check(probe_count, best_so_far.get(), &function, &ramp)?;
             probe_count += 1;
             let wait = clock.probe_wait(probe_timeout);
-            let (outcome, stderr, duration_ms) = spawn_probe(&self_exe, &args, value, wait)?;
+            let (outcome, stderr, duration_ms) = spawn_probe(
+                &self_exe,
+                &args,
+                &function,
+                &ramp,
+                &effective_arg_values,
+                value,
+                wait,
+            )?;
             clock.check_cut_short(
                 outcome,
                 wait,
@@ -1230,23 +1260,29 @@ pub fn run(args: LimitsArgs) -> Result<(), CliError> {
                 &function,
                 &ramp,
             )?;
-            record(ProbePhase::Refine, value, outcome, stderr, duration_ms)
+            record(ProbePhase::Refine, value, outcome, stderr, duration_ms).map(Some)
         };
-        let (last_success, first_failure, audit) =
-            refine_upper_bound_audited(last_ok, hi_start, &mut probe)?;
-        best = last_success;
-        first_failed = Some(first_failure);
+        let result = refine_upper_bound_audited_with_budget(last_ok, hi_start, &mut probe)?;
+        best = result.low;
+        first_failed = Some(result.high);
         // The value that set the final upper bound is the last failing step,
         // so its category is the standardized reason for the boundary. Fall
         // back to the doubling probe's category if refinement took no steps.
-        first_failure_category = audit
+        first_failure_category = result.audit
             .steps
             .iter()
             .rev()
             .find(|step| !step.succeeded)
             .and_then(|step| step.failure_category)
             .or(last_failure_category);
-        refinement_audit = Some(audit);
+        refinement_audit = Some(result.audit);
+        if result.budget_exhausted {
+            eprintln!(
+                "limits: boundary refinement stopped because the --max-probes budget was exhausted; \
+                 retaining the verified bracket [{best}, {}]",
+                result.high
+            );
+        }
     }
 
     // Measure resources at the best-known-good value, in-process this
@@ -1256,6 +1292,7 @@ pub fn run(args: LimitsArgs) -> Result<(), CliError> {
         &function,
         &ramp,
         &effective_arg_values,
+        &co_ramp_indices,
         best,
     )?;
 
@@ -1349,36 +1386,15 @@ pub fn run(args: LimitsArgs) -> Result<(), CliError> {
 fn spawn_probe(
     self_exe: &Path,
     args: &LimitsArgs,
+    function: &str,
+    ramp: &str,
+    arg_values: &[String],
     value: u32,
     probe_timeout: Duration,
 ) -> Result<(ProbeOutcome, String, Option<u64>), CliError> {
     let probe_start = args.record_probe_duration.then(Instant::now);
     let child = Command::new(self_exe)
-        .arg("__limits-probe")
-        .arg("--contract")
-        .arg(&args.contract)
-        .arg("--fn")
-        .arg(args.function.as_deref().unwrap_or(""))
-        .arg("--ramp")
-        .arg(args.ramp.as_deref().unwrap_or(""))
-        .arg("--value")
-        .arg(value.to_string())
-        .args(
-            args.arg_values
-                .iter()
-                .flat_map(|value| ["--arg", value.as_str()]),
-        )
-        .args(
-            args.co_ramp
-                .iter()
-                .flat_map(|name| ["--co-ramp", name.as_str()]),
-        )
-        .args(
-            args.wasm_target_dir
-                .iter()
-                .flat_map(|dir| ["--wasm-target-dir", dir.to_str().unwrap_or("")]),
-        )
-        .args(args.profile.iter().flat_map(|p| ["--profile", p.as_str()]))
+        .args(probe_child_args(args, function, ramp, arg_values, value))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -1429,18 +1445,77 @@ fn spawn_probe(
     Ok((outcome, stderr, duration_ms))
 }
 
+fn probe_child_args(
+    args: &LimitsArgs,
+    function: &str,
+    ramp: &str,
+    arg_values: &[String],
+    value: u32,
+) -> Vec<std::ffi::OsString> {
+    let mut child_args = vec![
+        "__limits-probe".into(),
+        "--contract".into(),
+        args.contract.as_os_str().to_os_string(),
+        "--fn".into(),
+        function.into(),
+        "--ramp".into(),
+        ramp.into(),
+        "--value".into(),
+        value.to_string().into(),
+    ];
+    for arg in arg_values {
+        child_args.push("--arg".into());
+        child_args.push(arg.into());
+    }
+    for name in &args.co_ramp {
+        child_args.push("--co-ramp".into());
+        child_args.push(name.into());
+    }
+    if let Some(dir) = &args.wasm_target_dir {
+        child_args.push("--wasm-target-dir".into());
+        child_args.push(dir.as_os_str().to_os_string());
+    }
+    if let Some(profile) = &args.profile {
+        child_args.push("--profile".into());
+        child_args.push(profile.into());
+    }
+    child_args
+}
+
 /// Runs `values` as concurrent probes, one thread each, and returns the results
 /// in the same order as `values`.
 fn probe_batch(
     self_exe: &Path,
     args: &LimitsArgs,
+    function: &str,
+    ramp: &str,
+    arg_values: &[String],
     values: &[u32],
+    max_workers: usize,
     probe_timeout: Duration,
 ) -> Vec<Result<(ProbeOutcome, String, Option<u64>), CliError>> {
+    probe_batch_with(values, max_workers, probe_timeout, |value, wait| {
+        spawn_probe(self_exe, args, function, ramp, arg_values, value, wait)
+    })
+}
+
+fn probe_batch_with<F>(
+    values: &[u32],
+    max_workers: usize,
+    probe_timeout: Duration,
+    launch: F,
+) -> Vec<Result<(ProbeOutcome, String, Option<u64>), CliError>>
+where
+    F: Fn(u32, Duration) -> Result<(ProbeOutcome, String, Option<u64>), CliError> + Sync,
+{
     std::thread::scope(|scope| {
         let workers: Vec<_> = values
             .iter()
-            .map(|&value| scope.spawn(move || spawn_probe(self_exe, args, value, probe_timeout)))
+            .take(max_workers)
+            .map(|&value| {
+                let launch = &launch;
+                scope.spawn(move || launch(value, probe_timeout))
+            })
             .collect();
         workers
             .into_iter()
@@ -1795,12 +1870,33 @@ fn fixed_step_batch(start: u32, upper_bound: u32, step: u32, jobs: usize) -> Vec
 /// The contract must succeed monotonically up to its ceiling: these checks detect
 /// observed inconsistencies, but cannot prove monotonicity at unprobed values.
 pub fn refine_upper_bound_audited<F>(
-    mut low: u32,
-    mut high: u32,
+    low: u32,
+    high: u32,
     probe: &mut F,
 ) -> Result<(u32, u32, RefinementAudit), CliError>
 where
     F: FnMut(u32) -> Result<ProbeOutcome, CliError>,
+{
+    let result = refine_upper_bound_audited_with_budget(low, high, &mut |value| {
+        probe(value).map(Some)
+    })?;
+    Ok((result.low, result.high, result.audit))
+}
+
+struct BudgetAwareRefinement {
+    low: u32,
+    high: u32,
+    audit: RefinementAudit,
+    budget_exhausted: bool,
+}
+
+fn refine_upper_bound_audited_with_budget<F>(
+    mut low: u32,
+    mut high: u32,
+    probe: &mut F,
+) -> Result<BudgetAwareRefinement, CliError>
+where
+    F: FnMut(u32) -> Result<Option<ProbeOutcome>, CliError>,
 {
     if low >= high {
         return Err(CliError(format!(
@@ -1808,14 +1904,34 @@ where
         )));
     }
 
-    if !probe(low)?.succeeded() {
+    let initial_low = low;
+    let initial_high = high;
+    let mut steps = Vec::new();
+    let mut step_num = 1;
+    let Some(lower_outcome) = probe(low)? else {
+        return Ok(BudgetAwareRefinement {
+            low,
+            high,
+            audit: refinement_audit(initial_low, initial_high, steps),
+            budget_exhausted: true,
+        });
+    };
+    if !lower_outcome.succeeded() {
         return Err(CliError(format!(
             "non-monotonic probe results: lower bound {low} no longer succeeds; \
              binary refinement requires a stable successful lower bound and failing upper bound; \
              check contract validation and probe timeouts, then re-run"
         )));
     }
-    if probe(high)?.succeeded() {
+    let Some(upper_outcome) = probe(high)? else {
+        return Ok(BudgetAwareRefinement {
+            low,
+            high,
+            audit: refinement_audit(initial_low, initial_high, steps),
+            budget_exhausted: true,
+        });
+    };
+    if upper_outcome.succeeded() {
         return Err(CliError(format!(
             "non-monotonic probe results: upper bound {high} now succeeds; \
              binary refinement requires a stable successful lower bound and failing upper bound; \
@@ -1823,14 +1939,13 @@ where
         )));
     }
 
-    let initial_low = low;
-    let initial_high = high;
-    let mut steps = Vec::new();
-    let mut step_num = 1;
-
+    let mut budget_exhausted = false;
     while low.saturating_add(1) < high {
         let middle = low + (high - low) / 2;
-        let outcome = probe(middle)?;
+        let Some(outcome) = probe(middle)? else {
+            budget_exhausted = true;
+            break;
+        };
         let succeeded = outcome.succeeded();
         let failure_category = match outcome {
             ProbeOutcome::Succeeded => None,
@@ -1852,15 +1967,28 @@ where
         step_num += 1;
     }
 
-    let audit = RefinementAudit {
+    Ok(BudgetAwareRefinement {
+        low,
+        high,
+        audit: refinement_audit(initial_low, initial_high, steps),
+        budget_exhausted,
+    })
+}
+
+fn refinement_audit(
+    initial_low: u32,
+    initial_high: u32,
+    steps: Vec<RefinementStep>,
+) -> RefinementAudit {
+    let final_success = steps.last().map_or(initial_low, |step| step.window_low);
+    let final_failure = steps.last().map_or(initial_high, |step| step.window_high);
+    RefinementAudit {
         initial_low,
         initial_high,
         steps,
-        final_success: low,
-        final_failure: high,
-    };
-
-    Ok((low, high, audit))
+        final_success,
+        final_failure,
+    }
 }
 
 /// Bool-returning convenience wrapper around [`refine_upper_bound_audited`],
@@ -2304,13 +2432,21 @@ fn measure_at(
     function: &str,
     ramp: &str,
     arg_values: &[String],
+    co_ramp_indices: &[usize],
     value: u32,
 ) -> Result<(u64, u64), CliError> {
     let (contract_id, env, fn_spec, ramp_index) = load(contract, function, ramp)?;
     let func = Symbol::new(&env, function);
     let mut budget = env.cost_estimate().budget();
     budget.reset_default();
-    let args_vec = build_args(&env, &fn_spec, ramp_index, &[], value, arg_values)?;
+    let args_vec = build_args(
+        &env,
+        &fn_spec,
+        ramp_index,
+        co_ramp_indices,
+        value,
+        arg_values,
+    )?;
     if !invoke_succeeds(&env, &contract_id, &func, args_vec) {
         return Err(CliError(format!(
             "internal error: {:?} reported ramp value {value} as successful during probing              but failed on in-process re-measurement for parameter {:?}; re-run to confirm the              boundary is stable, or lower --probe-timeout if the run is racing a hang",
@@ -3004,6 +3140,47 @@ mod tests {
         let err = refine_upper_bound(1, 4, &mut |_| Err(CliError("cannot spawn probe".into())))
             .unwrap_err();
         assert_eq!(err.0, "cannot spawn probe");
+    }
+
+    #[test]
+    fn refinement_budget_exhaustion_preserves_only_verified_bracket() {
+        let mut calls = Vec::new();
+        let exhausted_before_endpoints =
+            refine_upper_bound_audited_with_budget(8, 32, &mut |value| {
+                calls.push(value);
+                Ok(None)
+            })
+            .unwrap();
+        assert!(exhausted_before_endpoints.budget_exhausted);
+        assert_eq!(
+            (exhausted_before_endpoints.low, exhausted_before_endpoints.high),
+            (8, 32)
+        );
+        assert!(exhausted_before_endpoints.audit.steps.is_empty());
+        assert_eq!(calls, vec![8]);
+
+        calls.clear();
+        let exhausted_during_bisection =
+            refine_upper_bound_audited_with_budget(8, 32, &mut |value| {
+                calls.push(value);
+                match value {
+                    8 => Ok(Some(ProbeOutcome::Succeeded)),
+                    32 => Ok(Some(ProbeOutcome::Failed(ProbeFailureCategory::ExitFailure))),
+                    20 => Ok(Some(ProbeOutcome::Succeeded)),
+                    _ => Ok(None),
+                }
+            })
+            .unwrap();
+        assert!(exhausted_during_bisection.budget_exhausted);
+        assert_eq!(
+            (
+                exhausted_during_bisection.low,
+                exhausted_during_bisection.high
+            ),
+            (20, 32)
+        );
+        assert_eq!(exhausted_during_bisection.audit.steps.len(), 1);
+        assert_eq!(calls, vec![8, 32, 20, 26]);
     }
 
     #[test]
@@ -4329,6 +4506,42 @@ mod tests {
     }
 
     #[test]
+    fn child_probe_args_use_resolved_preset_and_explicit_arguments_once() {
+        let mut args = make_preset_args(None, None, Some("batch-payout"));
+        args.arg_values = vec!["amount=7".to_string()];
+        let (function, ramp, effective_args) = resolve_preset_defaults(&args).unwrap();
+        let child_args = probe_child_args(&args, &function, &ramp, &effective_args, 4);
+        let child_args = child_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(child_args.iter().filter(|arg| *arg == "--fn").count(), 1);
+        assert_eq!(
+            child_args.iter().filter(|arg| *arg == "batch_payout").count(),
+            1
+        );
+        assert_eq!(child_args.iter().filter(|arg| *arg == "--ramp").count(), 1);
+        assert_eq!(child_args.iter().filter(|arg| *arg == "recipients").count(), 1);
+        assert_eq!(child_args.iter().filter(|arg| *arg == "amount=7").count(), 1);
+
+        args.function = Some("custom_batch".to_string());
+        args.ramp = Some("items".to_string());
+        let (function, ramp, effective_args) = resolve_preset_defaults(&args).unwrap();
+        let child_args = probe_child_args(&args, &function, &ramp, &effective_args, 4);
+        let child_args = child_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            child_args.iter().filter(|arg| *arg == "custom_batch").count(),
+            1
+        );
+        assert_eq!(child_args.iter().filter(|arg| *arg == "items").count(), 1);
+        assert_eq!(child_args.iter().filter(|arg| *arg == "amount=7").count(), 1);
+    }
+
+    #[test]
     fn resolve_preset_defaults_uses_explicit_ramp_over_preset() {
         let args = make_preset_args(None, Some("custom_ramp"), Some("batch-payout"));
         let (function, ramp, _) = resolve_preset_defaults(&args).unwrap();
@@ -4658,9 +4871,36 @@ min_best=200
         // ramp index 0, co-ramp index 1, value 42
         let result = build_args(&env, &function_spec, 0, &[1], 42, &[]).unwrap();
         assert_eq!(result.len(), 2);
+        assert_eq!(result.get(0).unwrap().into_val(&env), 42u32);
+        assert_eq!(result.get(1).unwrap().into_val(&env), 42u32);
     }
 
     // ── #369: max-probes ─────────────────────────────────────────────────────
+
+    #[test]
+    fn probe_batch_does_not_launch_more_workers_than_remaining_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for batch in [
+            ladder_batch(1, SEARCH_UPPER_BOUND, 4),
+            fixed_step_batch(3, SEARCH_UPPER_BOUND, 3, 4),
+        ] {
+            for remaining in [1, 2] {
+                let invocations = AtomicUsize::new(0);
+                let results = probe_batch_with(
+                    &batch,
+                    remaining,
+                    Duration::from_secs(1),
+                    |_, _| {
+                        invocations.fetch_add(1, Ordering::SeqCst);
+                        Ok((ProbeOutcome::Succeeded, String::new(), None))
+                    },
+                );
+                assert_eq!(results.len(), remaining);
+                assert_eq!(invocations.load(Ordering::SeqCst), remaining);
+            }
+        }
+    }
 
     #[test]
     fn max_probes_flag_accepted_by_limits_args() {

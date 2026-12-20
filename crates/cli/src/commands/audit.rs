@@ -175,13 +175,25 @@ pub struct AuditArgs {
     /// - a single `.rs` file;
     /// - `-`: read Rust source from stdin.
     ///
-    /// While scanning a directory these are excluded (skipped, never
-    /// descended into): `target/`, `vendor/`, `node_modules/`, and any hidden
-    /// directory (its name begins with `.`, e.g. `.git/`, `.github/`, `.cargo/`),
-    /// along with any directories specified via `--exclude <DIR>` or `exclude` in
-    /// configuration (supporting exact directory paths relative to the project root;
-    /// glob matching is not supported). A
-    /// missing path is reported as an actionable error rather than an empty
+    /// **Directory exclusions** (exact directory paths relative to the
+    /// project root, resolved before any glob filter is applied): `target/`,
+    /// `vendor/`, `node_modules/`, any hidden directory (name begins with
+    /// `.`, e.g. `.git/`), plus any directory supplied via `--exclude <DIR>`
+    /// or `exclude` in configuration.  These directory exclusions use exact
+    /// path prefix matching, not glob syntax.
+    ///
+    /// **Glob-based file filters** (`--include` / `--exclude` patterns) are
+    /// evaluated against workspace-relative paths *after* the directory
+    /// exclusions above have already pruned the walk.  Include patterns
+    /// select files; exclude patterns veto files even when an include pattern
+    /// would match (exclude wins).  Example that includes all `.rs` files
+    /// under `src/` but skips generated sub-trees:
+    ///
+    /// ```text
+    /// audit . --include 'crates/**/src/**/*.rs' --exclude 'crates/**/gen/**'
+    /// ```
+    ///
+    /// A missing path is reported as an actionable error rather than an empty
     /// "no findings" result. Explicitly selecting an excluded directory or
     /// one of its files still scans that input. Empty Rust files are valid
     /// and produce no findings.
@@ -239,7 +251,14 @@ pub struct AuditArgs {
     pub list_rules: bool,
     /// Include glob patterns to filter scanned files. Can be specified multiple times.
     /// A file is scanned if it matches at least one include pattern (or if no include
-    /// patterns are specified).
+    /// patterns are specified). Patterns are matched against workspace-relative paths.
+    /// Exclude patterns (--exclude) take precedence over include patterns.
+    ///
+    /// Example: scan only source files under `crates/`, skipping test trees:
+    ///
+    /// ```text
+    /// --include 'crates/**/src/**/*.rs'
+    /// ```
     #[arg(long = "include", value_name = "GLOB", action = clap::ArgAction::Append, global = true)]
     pub include: Vec<String>,
     /// Path to a project-level audit config, overriding automatic discovery.
@@ -255,6 +274,21 @@ pub struct AuditArgs {
     /// Exclude glob patterns or directory paths relative to the workspace root
     /// from recursive scans. Repeatable. Exclude patterns take precedence over
     /// include patterns.
+    ///
+    /// Two forms are accepted and combined:
+    /// - **Exact directory paths** (no `*`, `?`, `[` or `{`): excluded by
+    ///   prefix match during the directory walk, so the whole subtree is
+    ///   pruned before any file is opened.  Paths are relative to the
+    ///   project (workspace) root.
+    /// - **Glob patterns** (contain `*`, `?`, `[` or `{`): matched against
+    ///   workspace-relative file paths after the walk.  Exclude globs always
+    ///   win over `--include` patterns.
+    ///
+    /// Example: exclude a generated directory and all test snapshots:
+    ///
+    /// ```text
+    /// --exclude src/gen --exclude '**/__snapshots__/*.rs'
+    /// ```
     #[arg(long = "exclude", value_name = "GLOB_OR_DIR", action = clap::ArgAction::Append, global = true)]
     pub exclude: Vec<String>,
     /// Run only the specified audit rule(s) by stable identifier (repeatable
@@ -554,6 +588,17 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
         )?
     };
 
+    // Validate and load the baseline before any early return so that a
+    // missing or malformed --baseline file is always reported, even when no
+    // source files match the configured include/exclude filters (#753).
+    let mut baseline = if refresh_baseline_target.is_some() {
+        Vec::new()
+    } else {
+        let mut loaded = load_baseline(&args.baseline)?;
+        normalize_baseline_entries(&mut loaded, &workspace)?;
+        loaded
+    };
+
     if refresh_baseline_target.is_none()
         && !stdin
         && (!args.include.is_empty() || !args.exclude.is_empty())
@@ -614,13 +659,6 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
         }
         return Ok(());
     }
-    let mut baseline = if refresh_baseline_target.is_some() {
-        Vec::new()
-    } else {
-        let mut loaded = load_baseline(&args.baseline)?;
-        normalize_baseline_entries(&mut loaded, &workspace)?;
-        loaded
-    };
     let _ = &mut baseline;
     let mut findings = Vec::new();
 
@@ -1606,23 +1644,112 @@ fn list_rules(format: AuditOutputFormat) -> Result<(), CliError> {
     }
 }
 
-/// Count visible character width of a string, ignoring ANSI escape sequences.
-/// Wide characters are counted as 1 character width.
+/// Count visible display cells of a string, ignoring ANSI CSI escape sequences.
+///
+/// Unicode policy:
+/// - ANSI CSI sequences (`ESC [` … final-byte) are stripped before counting.
+/// - Combining marks (category M) have zero display width.
+/// - CJK wide characters and other characters with Unicode East_Asian_Width
+///   property `Wide` or `Fullwidth` count as 2 cells.
+/// - All other characters count as 1 cell.
+///
+/// This matches the behaviour of most terminal emulators and ensures that
+/// a wrap boundary computed here aligns with what the user actually sees.
 pub fn visible_width(s: &str) -> usize {
     let mut count = 0;
-    let mut in_escape = false;
-    for c in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
         if c == '\x1b' {
-            in_escape = true;
-        } else if in_escape {
-            if c.is_ascii_alphabetic() {
-                in_escape = false;
+            // Skip a CSI sequence: ESC [ <params> <final-byte>
+            if chars.peek() == Some(&'[') {
+                chars.next(); // consume '['
+                for skipped in chars.by_ref() {
+                    if skipped.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
             }
-        } else {
-            count += 1;
+            // Other ESC forms: drop the ESC byte and continue.
+            continue;
         }
+        // Combining marks have zero display width.
+        if is_combining_mark(c) {
+            continue;
+        }
+        // Wide characters occupy two terminal cells.
+        count += if is_wide_char(c) { 2 } else { 1 };
     }
     count
+}
+
+/// Returns `true` for Unicode combining marks (general category M: Mn, Mc, Me).
+/// These overlay the preceding base character and consume no extra cell width.
+fn is_combining_mark(c: char) -> bool {
+    let cp = c as u32;
+    // Combining Diacritical Marks (U+0300–U+036F)
+    (0x0300..=0x036F).contains(&cp)
+    // Combining Diacritical Marks Extended (U+1AB0–U+1AFF)
+    || (0x1AB0..=0x1AFF).contains(&cp)
+    // Combining Diacritical Marks Supplement (U+1DC0–U+1DFF)
+    || (0x1DC0..=0x1DFF).contains(&cp)
+    // Combining Diacritical Marks for Symbols (U+20D0–U+20FF)
+    || (0x20D0..=0x20FF).contains(&cp)
+    // Combining Half Marks (U+FE20–U+FE2F)
+    || (0xFE20..=0xFE2F).contains(&cp)
+}
+
+/// Returns `true` for characters that occupy two terminal cells.
+///
+/// Covers the most common Wide/Fullwidth ranges:
+/// - CJK Unified Ideographs and extensions
+/// - Hangul syllables and jamo
+/// - Katakana / Hiragana
+/// - Fullwidth ASCII (U+FF01–U+FF60) and Halfwidth/Fullwidth Forms
+/// - Enclosed CJK Letters and Months (U+3200–U+32FF)
+/// - CJK Compatibility and enclosed forms
+/// - Emoji and Miscellaneous Symbols (selected ranges)
+fn is_wide_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(cp,
+        0x1100..=0x115F   // Hangul Jamo
+        | 0x2E80..=0x2EFF // CJK Radicals Supplement
+        | 0x2F00..=0x2FDF // Kangxi Radicals
+        | 0x2FF0..=0x2FFF // Ideographic Description Characters
+        | 0x3000..=0x303F // CJK Symbols and Punctuation
+        | 0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x3100..=0x312F // Bopomofo
+        | 0x3130..=0x318F // Hangul Compatibility Jamo
+        | 0x3190..=0x319F // Kanbun
+        | 0x31A0..=0x31BF // Bopomofo Extended
+        | 0x31C0..=0x31EF // CJK Strokes
+        | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+        | 0x3200..=0x32FF // Enclosed CJK Letters and Months
+        | 0x3300..=0x33FF // CJK Compatibility
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xA000..=0xA48F // Yi Syllables
+        | 0xA490..=0xA4CF // Yi Radicals
+        | 0xA960..=0xA97F // Hangul Jamo Extended-A
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0xD7B0..=0xD7FF // Hangul Jamo Extended-B
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0xFE10..=0xFE19 // Vertical Forms
+        | 0xFE30..=0xFE4F // CJK Compatibility Forms
+        | 0xFE50..=0xFE6F // Small Form Variants
+        | 0xFF01..=0xFF60 // Fullwidth ASCII + Fullwidth Brackets
+        | 0xFFE0..=0xFFE6 // Fullwidth Signs
+        | 0x1B000..=0x1B0FF // Kana Supplement
+        | 0x1F004        // Mahjong tile (emoji)
+        | 0x1F0CF        // Playing card (emoji)
+        | 0x1F200..=0x1F2FF // Enclosed Ideographic Supplement
+        | 0x1F300..=0x1F64F // Miscellaneous Symbols, Emoticons
+        | 0x1F900..=0x1F9FF // Supplemental Symbols and Pictographs
+        | 0x20000..=0x2A6DF // CJK Unified Ideographs Extension B
+        | 0x2A700..=0x2CEAF // CJK Extensions C/D/E
+        | 0x2CEB0..=0x2EBEF // CJK Extension F
+        | 0x2F800..=0x2FA1F // CJK Compatibility Ideographs Supplement
+    )
 }
 
 /// Wraps the human-readable message part of a finding at word boundaries,
@@ -2049,29 +2176,6 @@ impl<'a> DiagnosticRenderer<'a> {
 
         let mut output = String::new();
         for finding in self.findings {
-            let prefix = if color {
-                let sev_str = match finding.severity.as_str() {
-                    "error" => "\x1b[1;31m[error]\x1b[0m",
-                    "warning" => "\x1b[1;33m[warning]\x1b[0m",
-                    _ => &format!("\x1b[1;34m[{}]\x1b[0m", finding.severity),
-                };
-                format!(
-                    "\x1b[1m{}:{}:\x1b[0m {} \x1b[1;36m{}:\x1b[0m ",
-                    display_audit_path(&finding.file),
-                    finding.line,
-                    sev_str,
-                    finding.rule,
-                )
-            } else {
-                format!(
-                    "{}:{}: [{}] {}: ",
-                    display_audit_path(&finding.file),
-                    finding.line,
-                    finding.severity,
-                    finding.rule,
-                )
-            };
-
             let loc = match finding.end_line {
                 Some(end) if end > finding.line => {
                     format!(
@@ -2083,27 +2187,33 @@ impl<'a> DiagnosticRenderer<'a> {
                 }
                 _ => format!("{}:{}:", display_audit_path(&finding.file), finding.line),
             };
-            if width.is_some() {
-                let wrapped_prefix = if color {
-                    format!(
-                        "\x1b[1m{}:\x1b[0m \x1b[1;33m[{}]\x1b[0m \x1b[1;36m{}:\x1b[0m ",
-                        loc, finding.severity, finding.rule
-                    )
-                } else {
-                    format!("{} [{}] {}: ", loc, finding.severity, finding.rule)
+            // Build a single colored (or plain) prefix used by both the
+            // wrapped and unwrapped code paths.  Previously the unwrapped
+            // branch constructed its own plain prefix, discarding color (#755).
+            let display_prefix = if color {
+                let sev_colored = match finding.severity.as_str() {
+                    "error" => "\x1b[1;31m[error]\x1b[0m".to_string(),
+                    "warning" => "\x1b[1;33m[warning]\x1b[0m".to_string(),
+                    other => format!("\x1b[1;34m[{other}]\x1b[0m"),
                 };
+                format!(
+                    "\x1b[1m{}:\x1b[0m {sev_colored} \x1b[1;36m{}:\x1b[0m ",
+                    loc, finding.rule
+                )
+            } else {
+                format!("{} [{}] {}: ", loc, finding.severity, finding.rule)
+            };
+            if width.is_some() {
                 output.push_str(&wrap_finding_message(
-                    &wrapped_prefix,
+                    &display_prefix,
                     &finding.message,
                     width,
                 ));
             } else {
-                output.push_str(&format!(
-                    "{} [{}] {}: {}\n",
-                    loc, finding.severity, finding.rule, finding.message
-                ));
+                output.push_str(&display_prefix);
+                output.push_str(&finding.message);
+                output.push('\n');
             }
-            let _ = prefix;
             if let Some(snippet) = &finding.source_snippet {
                 if color {
                     output.push_str(&format!(
@@ -6143,5 +6253,182 @@ mod tests {
         );
         assert!(validate_virtual_stdin_path(Path::new("../editor.rs")).is_err());
         assert!(validate_virtual_stdin_path(Path::new("/tmp/editor.rs")).is_err());
+    // ---- #756: visible_width counts display cells, not code points ----
+
+    #[test]
+    fn visible_width_cjk_characters_count_as_two_cells() {
+        // CJK characters are 2 display cells wide.
+        assert_eq!(visible_width("雪"), 2, "single CJK char must be 2 cells");
+        assert_eq!(visible_width("雪花"), 4, "two CJK chars must be 4 cells");
+        // Plain ASCII is 1 cell each.
+        assert_eq!(visible_width("hello"), 5);
+        // Mixed ASCII + CJK.
+        assert_eq!(visible_width("hi雪"), 4, "2 ASCII + 1 CJK = 4 cells");
+    }
+
+    #[test]
+    fn visible_width_combining_marks_have_zero_width() {
+        // U+0301 COMBINING ACUTE ACCENT overlays the preceding 'e'.
+        assert_eq!(visible_width("e\u{0301}"), 1, "base + combining = 1 cell");
+        // Multiple combining marks after one base character.
+        assert_eq!(visible_width("a\u{0300}\u{0301}"), 1, "base + 2 combining = 1 cell");
+        // Combining mark between two ASCII chars.
+        assert_eq!(visible_width("a\u{0300}b"), 2, "a+combining+b = 2 cells");
+    }
+
+    #[test]
+    fn visible_width_ansi_sequences_are_excluded() {
+        assert_eq!(visible_width("\x1b[1;33m[warning]\x1b[0m"), 9);
+        assert_eq!(visible_width("\x1b[1msrc/lib.rs:1:\x1b[0m"), 14);
+        // Plain text is unaffected.
+        assert_eq!(visible_width("[warning]"), 9);
+    }
+
+    #[test]
+    fn visible_width_colored_and_plain_equivalent_prefixes_match() {
+        let plain = "src/lib.rs:1: [warning] rule: ";
+        let colored = "\x1b[1msrc/lib.rs:1:\x1b[0m \x1b[1;33m[warning]\x1b[0m \x1b[1;36mrule:\x1b[0m ";
+        assert_eq!(
+            visible_width(plain),
+            visible_width(colored),
+            "plain and colored equivalent prefixes must have same visible width"
+        );
+    }
+
+    // ---- #756: wrap_finding_message uses display cells for break points ----
+
+    #[test]
+    fn wrap_finding_message_colored_and_plain_choose_same_breaks() {
+        let plain   = "src/lib.rs:1: [warning] rule: "; // 30 visible cells
+        let colored = "\x1b[1msrc/lib.rs:1:\x1b[0m \x1b[1;33m[warning]\x1b[0m \x1b[1;36mrule:\x1b[0m ";
+
+        assert_eq!(visible_width(plain), visible_width(colored));
+
+        let message = "one two three four five six seven eight nine ten eleven twelve";
+        let wrapped_plain  = wrap_finding_message(plain,   message, Some(50));
+        let wrapped_colored = wrap_finding_message(colored, message, Some(50));
+
+        assert_eq!(
+            wrapped_plain.lines().count(),
+            wrapped_colored.lines().count(),
+            "plain and colored wrapping must choose the same line breaks"
+        );
+    }
+
+    #[test]
+    fn wrap_finding_message_wide_char_word_does_not_overflow() {
+        let prefix = "file.rs:1: [warning] rule: "; // 27 visible cells
+        let message = "text \u{96EA}\u{82B1} more words follow here now"; // 雪花 = 4 cells
+        let wrapped = wrap_finding_message(prefix, message, Some(40));
+        for line in wrapped.lines() {
+            assert!(
+                visible_width(line) <= 40,
+                "line must not exceed width=40 in display cells: {:?} ({})",
+                line, visible_width(line)
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_finding_message_combining_accent_at_wrap_boundary() {
+        let prefix  = "file.rs:1: [warning] r: "; // 24 visible cells
+        // "cafe\u{0301}" = 4 display cells (combining accent has 0 width).
+        // At width=30: prefix=24, 6 cells remain — the word fits.
+        let message = "cafe\u{0301} normal words here";
+        let wrapped = wrap_finding_message(prefix, message, Some(30));
+        let first_line = wrapped.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("cafe\u{0301}"),
+            "word with combining accent must fit on first line: {first_line:?}"
+        );
+        assert!(
+            visible_width(first_line) <= 30,
+            "first line must not exceed width=30: {first_line:?} ({})",
+            visible_width(first_line)
+        );
+    }
+
+    // ---- #755: unwrapped colored output uses the constructed colored prefix ----
+
+    #[test]
+    fn render_text_colored_unwrapped_contains_ansi_codes() {
+        let finding = sample_finding("src/lib.rs", 3, "missing-require-auth", "fn w needs auth");
+        let renderer = DiagnosticRenderer::new(&[finding]);
+        let colored = renderer.render_text_colored_with_width(true, None);
+        assert!(
+            colored.contains("\x1b["),
+            "unwrapped colored text must contain ANSI escape codes: {colored:?}"
+        );
+        assert!(
+            colored.contains("[warning]"),
+            "severity must appear in colored unwrapped output: {colored:?}"
+        );
+    }
+
+    #[test]
+    fn render_text_colored_unwrapped_and_wrapped_stripped_lines_match() {
+        // With a very wide width, wrapping never fires: both paths must
+        // produce the same visible content.
+        let finding = sample_finding("src/lib.rs", 3, "missing-require-auth", "fn w needs auth");
+        let renderer = DiagnosticRenderer::new(&[finding]);
+        let unwrapped = renderer.render_text_colored_with_width(true, None);
+        let wrapped   = renderer.render_text_colored_with_width(true, Some(1000));
+
+        fn strip_ansi(s: &str) -> String {
+            let mut out = String::new();
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'[') {
+                    chars.next();
+                    for sk in chars.by_ref() { if sk.is_ascii_alphabetic() { break; } }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+
+        let uw_plain = strip_ansi(&unwrapped);
+        let wr_plain  = strip_ansi(&wrapped);
+        // The finding lines must be identical after stripping ANSI.
+        let uw_line = uw_plain.lines().find(|l| l.contains("missing-require-auth")).unwrap_or("");
+        let wr_line  = wr_plain.lines().find(|l| l.contains("missing-require-auth")).unwrap_or("");
+        assert!(!uw_line.is_empty(), "unwrapped must have a finding line");
+        assert!(!wr_line.is_empty(),  "wrapped must have a finding line");
+        assert_eq!(uw_line, wr_line, "stripped finding lines must match");
+    }
+
+    // ---- #753: baseline validated before early-return for empty source list ----
+
+    #[test]
+    fn load_baseline_missing_file_returns_actionable_error() {
+        let missing = Path::new("does_not_exist_at_all_baseline.json");
+        let err = load_baseline(&Some(missing.to_path_buf())).unwrap_err();
+        assert!(err.0.contains("failed to read baseline file"), "{}", err.0);
+        assert!(err.0.contains("does_not_exist_at_all_baseline.json"), "{}", err.0);
+    }
+
+    #[test]
+    fn load_baseline_invalid_json_returns_actionable_error() {
+        let root = std::env::temp_dir().join(format!("stk-baseline-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("bad.json");
+        std::fs::write(&path, b"[not valid json").unwrap();
+        let err = load_baseline(&Some(path)).unwrap_err();
+        assert!(err.0.contains("failed to parse baseline JSON"), "{}", err.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_baseline_valid_empty_array_succeeds() {
+        let root = std::env::temp_dir().join(format!("stk-baseline-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("empty.json");
+        std::fs::write(&path, b"[]").unwrap();
+        let entries = load_baseline(&Some(path)).unwrap();
+        assert!(entries.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

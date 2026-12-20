@@ -31,7 +31,7 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 use super::CliError;
 
@@ -55,6 +55,20 @@ pub struct ReleaseVerifyArgs {
     /// implied by releasing this version.
     #[arg(long)]
     show_changes: bool,
+    /// Output format. JSON keeps stdout machine-parseable so automation can
+    /// consume release findings without scraping the human-readable report.
+    #[arg(long, value_enum, default_value_t = ReleaseVerifyFormat::Text)]
+    format: ReleaseVerifyFormat,
+}
+
+/// Machine- and human-readable release-verify output formats.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ReleaseVerifyFormat {
+    /// Human-readable findings on stdout/stderr.
+    Text,
+    /// A stable JSON report with the checked version, overall verdict and
+    /// structured file/field findings.
+    Json,
 }
 
 /// Run `release-verify`: check that the workspace's crate metadata is
@@ -126,18 +140,35 @@ pub fn run(args: ReleaseVerifyArgs) -> Result<(), CliError> {
     }
 
     if findings.is_empty() {
-        println!(
-            "release-verify: OK — workspace and both published crates are consistent at v{workspace_version}."
-        );
-        println!(
-            "  workspace version: {workspace_version}\n  published crates: {}",
-            PUBLISHED_CRATES.join(", ")
-        );
+        if args.format == ReleaseVerifyFormat::Json {
+            print_release_json(&workspace_version, &[]);
+        } else {
+            println!(
+                "release-verify: OK — workspace and both published crates are consistent at v{workspace_version}."
+            );
+            println!(
+                "  workspace version: {workspace_version}\n  published crates: {}",
+                PUBLISHED_CRATES.join(", ")
+            );
+        }
         return Ok(());
     }
 
+    if args.format == ReleaseVerifyFormat::Json {
+        // Keep stdout machine-parseable: the whole report is one JSON
+        // document and the human-readable summary stays on stderr.
+        print_release_json(&workspace_version, &findings);
+        for finding in &findings {
+            eprintln!("release-verify: {}", finding.message);
+        }
+        return Err(CliError(format!(
+            "release-verify found {} problem(s) at v{workspace_version}; fix the issues reported in the JSON output before tagging.",
+            findings.len()
+        )));
+    }
+
     for finding in &findings {
-        eprintln!("release-verify: {finding}");
+        println!("release-verify: {}", finding.message);
     }
     Err(CliError(format!(
         "release-verify found {} problem(s) at v{workspace_version}; fix the issues above before tagging.",
@@ -145,8 +176,54 @@ pub fn run(args: ReleaseVerifyArgs) -> Result<(), CliError> {
     )))
 }
 
-/// A single metadata invariant violation, formatted for stderr.
-type Finding = String;
+/// Print the machine-readable release verification report to stdout as a
+/// single JSON document, so automation never scrapes human-readable text.
+fn print_release_json(version: &str, findings: &[ReleaseFinding]) {
+    let findings: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|finding| {
+            serde_json::json!({
+                "file": finding.file,
+                "field": finding.field,
+                "message": finding.message,
+            })
+        })
+        .collect();
+    let report = serde_json::json!({
+        "tool": "soroban-testkit",
+        "command": "release-verify",
+        "version": version,
+        "ok": findings.is_empty(),
+        "findings": findings,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+}
+
+/// A single metadata invariant violation. `file` names the manifest or
+/// document the finding belongs to and `field` the metadata key involved
+/// (absent for whole-document findings such as a missing changelog
+/// section), so JSON consumers get structure rather than parsed prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReleaseFinding {
+    file: String,
+    field: Option<String>,
+    message: String,
+}
+
+impl ReleaseFinding {
+    fn new(
+        file: impl Into<String>,
+        field: Option<&str>,
+        message: String,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            field: field.map(ToString::to_string),
+            message,
+        }
+    }
+}
+
 
 /// Strip a leading `v` from a version string (e.g. `v0.1.0` -> `0.1.0`).
 fn strip_leading_v(version: &str) -> &str {
@@ -222,13 +299,19 @@ fn extract_sdk_pin(manifest: &str) -> Result<String, CliError> {
 }
 
 /// Find the first `key = "value"` line in `text` and return the value.
+/// Values that are empty or whitespace-only are treated as absent: a blank
+/// `repository = ""` is a missing repository for release purposes.
 fn first_matching_line_value(text: &str, key: &str) -> Option<String> {
     let prefix = format!("{key} = \"");
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix(&prefix) {
             if let Some(end) = rest.find('"') {
-                return Some(rest[..end].to_owned());
+                let value = &rest[..end];
+                if !value.trim().is_empty() {
+                    return Some(value.to_owned());
+                }
+                return None;
             }
         }
     }
@@ -237,7 +320,9 @@ fn first_matching_line_value(text: &str, key: &str) -> Option<String> {
 
 /// Extract a `key = "value"` from within a specific TOML section.
 /// Stops searching when the next section header is encountered.
-/// Handles both `key = "value"` and `key="value"` forms.
+/// Handles both `key = "value"` and `key="value"` forms. Values that are
+/// empty or whitespace-only yield `None`: a blank `repository = ""` or
+/// `license = ""` is treated as unset by every release check.
 fn extract_from_section(text: &str, section: &str, key: &str) -> Option<String> {
     let mut in_section = false;
 
@@ -265,7 +350,14 @@ fn extract_from_section(text: &str, section: &str, key: &str) -> Option<String> 
             for pattern in &key_patterns {
                 if let Some(rest) = trimmed.strip_prefix(pattern) {
                     if let Some(end) = rest.find('"') {
-                        return Some(rest[..end].to_owned());
+                        let value = &rest[..end];
+                        if !value.trim().is_empty() {
+                            return Some(value.to_owned());
+                        }
+                        // A blank value for this key in this section means
+                        // the key is unset for release purposes; keep
+                        // scanning only if a later line re-declares it.
+                        continue;
                     }
                 }
             }
@@ -275,31 +367,43 @@ fn extract_from_section(text: &str, section: &str, key: &str) -> Option<String> 
 }
 
 /// Check that `[workspace.package] version` is literally set in the root
-/// manifest (used only when the caller did not pass `--version`).
-fn check_workspace_version_set(manifest: &str) -> Vec<Finding> {
-    if first_matching_line_value(manifest, "version").is_some() {
-        return Vec::new();
+/// manifest (used only when the caller did not pass `--version`). Reads only
+/// that section so a `version = "..."` dependency pin elsewhere in the
+/// manifest cannot masquerade as the workspace package version.
+fn check_workspace_version_set(manifest: &str) -> Vec<ReleaseFinding> {
+    match extract_from_section(manifest, "[workspace.package]", "version") {
+        Some(v) if !v.trim().is_empty() => Vec::new(),
+        _ => vec![ReleaseFinding::new(
+            "Cargo.toml",
+            Some("version"),
+            "Cargo.toml: [workspace.package] version is not set; add `version = \"<x.y.z>\"` under [workspace.package].".to_owned(),
+        )],
     }
-    vec![format!(
-        "Cargo.toml: [workspace.package] version is not set; add `version = \"<x.y.z>\"` under [workspace.package]."
-    )]
 }
 
 /// Check that a published crate's manifest matches the workspace version,
 /// either by inheriting it (`version.workspace = true`) or by declaring the
 /// same literal version.
-fn check_crate_version(crate_rel: &str, manifest: &str, expected: &str) -> Vec<Finding> {
+fn check_crate_version(crate_rel: &str, manifest: &str, expected: &str) -> Vec<ReleaseFinding> {
     if manifest.contains("version.workspace = true") || manifest.contains("version.workspace=true")
     {
         return Vec::new();
     }
     match first_matching_line_value(manifest, "version") {
         Some(v) if v == expected => Vec::new(),
-        Some(v) => vec![format!(
-            "{crate_rel}/Cargo.toml: version is \"{v}\" but workspace version is \"{expected}\"; set `version.workspace = true` or align the literal."
+        Some(v) => vec![ReleaseFinding::new(
+            "crates/*/Cargo.toml",
+            Some("version"),
+            format!(
+                "{crate_rel}/Cargo.toml: version is \"{v}\" but workspace version is \"{expected}\"; set `version.workspace = true` or align the literal."
+            ),
         )],
-        None => vec![format!(
-            "{crate_rel}/Cargo.toml: no version declared; set `version.workspace = true` to inherit the workspace version ({expected})."
+        None => vec![ReleaseFinding::new(
+            "crates/*/Cargo.toml",
+            Some("version"),
+            format!(
+                "{crate_rel}/Cargo.toml: no version declared; set `version.workspace = true` to inherit the workspace version ({expected})."
+            ),
         )],
     }
 }
@@ -307,7 +411,7 @@ fn check_crate_version(crate_rel: &str, manifest: &str, expected: &str) -> Vec<F
 /// Check that a published crate inherits a given field from the workspace
 /// (e.g. `repository.workspace = true`, `license.workspace = true`). A
 /// hardcoded value here would drift from the workspace on the next edit.
-fn check_crate_inherits(crate_rel: &str, manifest: &str, field: &str) -> Vec<Finding> {
+fn check_crate_inherits(crate_rel: &str, manifest: &str, field: &str) -> Vec<ReleaseFinding> {
     let inherits = format!("{field}.workspace = true");
     let inherited = manifest
         .parse::<toml::Value>()
@@ -319,24 +423,36 @@ fn check_crate_inherits(crate_rel: &str, manifest: &str, field: &str) -> Vec<Fin
     if inherited {
         return Vec::new();
     }
-    vec![format!(
-        "{crate_rel}/Cargo.toml: missing `{inherits}`; a hardcoded or missing {field} would drift from the workspace on the next edit."
+    vec![ReleaseFinding::new(
+        "crates/*/Cargo.toml",
+        Some(field),
+        format!(
+            "{crate_rel}/Cargo.toml: missing `{inherits}`; a hardcoded or missing {field} would drift from the workspace on the next edit."
+        ),
     )]
 }
 
 /// Check that the workspace manifest has a literal value for `field` under
-/// `[workspace.package]`.
-fn check_workspace_field_set(manifest: &str, field: &str) -> Vec<Finding> {
-    if first_matching_line_value(manifest, field).is_some() {
-        return Vec::new();
+/// `[workspace.package]`. Blank values (`""`, whitespace-only) count as
+/// unset: a released crate would inherit an empty repository or license
+/// link, so release verification rejects them.
+fn check_workspace_field_set(manifest: &str, field: &str) -> Vec<ReleaseFinding> {
+    if let Some(v) = extract_from_section(manifest, "[workspace.package]", field) {
+        if !v.trim().is_empty() {
+            return Vec::new();
+        }
     }
-    vec![format!(
-        "Cargo.toml: [workspace.package] {field} is not set; add `{field} = \"<value>\"` so both published crates inherit it."
+    vec![ReleaseFinding::new(
+        "Cargo.toml",
+        Some(field),
+        format!(
+            "Cargo.toml: [workspace.package] {field} is not set; add `{field} = \"<value>\"` so both published crates inherit it."
+        ),
     )]
 }
 
 /// Check that `CHANGELOG.md` has a `## [<version>]` heading.
-fn check_changelog_has_version(changelog: &str, version: &str) -> Vec<Finding> {
+fn check_changelog_has_version(changelog: &str, version: &str) -> Vec<ReleaseFinding> {
     let heading = format!("## [{version}]");
     if changelog
         .lines()
@@ -344,20 +460,26 @@ fn check_changelog_has_version(changelog: &str, version: &str) -> Vec<Finding> {
     {
         return Vec::new();
     }
-    vec![format!(
-        "CHANGELOG.md: no \"## [{version}]\" section; move the [Unreleased] content into a dated entry before tagging v{version}."
+    vec![ReleaseFinding::new(
+        "CHANGELOG.md",
+        None,
+        format!(
+            "CHANGELOG.md: no \"## [{version}]\" section; move the [Unreleased] content into a dated entry before tagging v{version}."
+        ),
     )]
 }
 
 /// Check that `COMPATIBILITY.md` mentions the pinned `soroban-sdk` version
 /// in the current matrix row, not just anywhere (e.g., not in examples or old rows).
-fn check_compatibility_lists_sdk(compatibility: &str, sdk_pin: &str) -> Vec<Finding> {
+fn check_compatibility_lists_sdk(compatibility: &str, sdk_pin: &str) -> Vec<ReleaseFinding> {
     // Look for the SDK version specifically in the "Current matrix" section.
     // The section starts with "## Current matrix" and ends at the next ## heading.
     let current_section_start = match compatibility.find("## Current matrix") {
         Some(pos) => pos,
-        None => return vec![format!(
-            "COMPATIBILITY.md: missing \"## Current matrix\" section; add the matrix before releasing."
+        None => return vec![ReleaseFinding::new(
+            "COMPATIBILITY.md",
+            Some("soroban-sdk"),
+            "COMPATIBILITY.md: missing \"## Current matrix\" section; add the matrix before releasing.".to_owned(),
         )],
     };
 
@@ -391,8 +513,12 @@ fn check_compatibility_lists_sdk(compatibility: &str, sdk_pin: &str) -> Vec<Find
         }
     }
 
-    vec![format!(
-        "COMPATIBILITY.md: the pinned soroban-sdk version ({sdk_pin}) is not in the current matrix row; update the compatibility matrix before releasing."
+    vec![ReleaseFinding::new(
+        "COMPATIBILITY.md",
+        Some("soroban-sdk"),
+        format!(
+            "COMPATIBILITY.md: the pinned soroban-sdk version ({sdk_pin}) is not in the current matrix row; update the compatibility matrix before releasing."
+        ),
     )]
 }
 
@@ -498,15 +624,16 @@ soroban-sdk = { features = [\"testutils\"], version = \"27.0.6\" }
     fn crate_version_fails_on_mismatched_literal() {
         let findings = check_crate_version("crates/cli", CLI_MANIFEST_WRONG, "0.1.0");
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].contains("0.0.9"));
-        assert!(findings[0].contains("0.1.0"));
+        assert!(findings[0].message.contains("0.0.9"));
+        assert!(findings[0].message.contains("0.1.0"));
+        assert_eq!(findings[0].field.as_deref(), Some("version"));
     }
 
     #[test]
     fn crate_inherits_finds_missing_field() {
         let findings = check_crate_inherits("crates/cli", CLI_MANIFEST_WRONG, "repository");
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].contains("repository.workspace = true"));
+        assert!(findings[0].message.contains("repository.workspace = true"));
     }
 
     #[test]
@@ -531,6 +658,55 @@ soroban-sdk = { features = [\"testutils\"], version = \"27.0.6\" }
         let findings =
             check_workspace_field_set("[workspace.package]\nversion = \"0.1.0\"\n", "repository");
         assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].field.as_deref(), Some("repository"));
+    }
+
+    #[test]
+    fn workspace_field_set_rejects_empty_quotes() {
+        let manifest = "[workspace.package]\nversion = \"0.1.0\"\nrepository = \"\"\nlicense = \"\"\n";
+        for field in ["repository", "license"] {
+            let findings = check_workspace_field_set(manifest, field);
+            assert_eq!(findings.len(), 1, "{field}");
+            assert_eq!(findings[0].field.as_deref(), Some(field));
+            assert!(findings[0].message.contains(field));
+        }
+        // Both invalid fields are reported together.
+        let mut all = check_workspace_field_set(manifest, "repository");
+        all.extend(check_workspace_field_set(manifest, "license"));
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn workspace_field_set_rejects_whitespace_only_values() {
+        let manifest = "[workspace.package]\nversion = \"0.1.0\"\nrepository = \"   \"\nlicense = \"\t\"\n";
+        for field in ["repository", "license"] {
+            let findings = check_workspace_field_set(manifest, field);
+            assert_eq!(findings.len(), 1, "{field}");
+        }
+    }
+
+    #[test]
+    fn workspace_field_set_ignores_values_outside_workspace_package() {
+        // A populated `repository` under another section must not satisfy the
+        // workspace.package check, mirroring how crate dependencies cannot.
+        let manifest = "[package]\nrepository = \"https://example.com/other\"\n\n[workspace.package]\nversion = \"0.1.0\"\n";
+        let findings = check_workspace_field_set(manifest, "repository");
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn workspace_version_set_rejects_blank_value() {
+        let manifest = "[workspace.package]\nversion = \"\"\nrepository = \"https://github.com/soroban-testkit/soroban-testkit\"\n";
+        let findings = check_workspace_version_set(manifest);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].field.as_deref(), Some("version"));
+    }
+
+    #[test]
+    fn crate_version_reports_no_version_for_blank_literal() {
+        let manifest = "[package]\nname = \"soroban-testkit\"\nversion = \"\"\n";
+        let findings = check_crate_version("crates/testkit", manifest, "0.1.0");
+        assert_eq!(findings.len(), 1);
     }
 
     #[test]
@@ -543,7 +719,8 @@ soroban-sdk = { features = [\"testutils\"], version = \"27.0.6\" }
     fn changelog_check_fails_on_missing_version() {
         let findings = check_changelog_has_version(CHANGELOG, "9.9.9");
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].contains("9.9.9"));
+        assert!(findings[0].message.contains("9.9.9"));
+        assert_eq!(findings[0].file, "CHANGELOG.md");
     }
 
     #[test]
@@ -556,7 +733,7 @@ soroban-sdk = { features = [\"testutils\"], version = \"27.0.6\" }
     fn compatibility_check_fails_when_sdk_pin_missing() {
         let findings = check_compatibility_lists_sdk(COMPATIBILITY, "99.0.0");
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].contains("99.0.0"));
+        assert!(findings[0].message.contains("99.0.0"));
     }
 
     #[test]
@@ -564,7 +741,7 @@ soroban-sdk = { features = [\"testutils\"], version = \"27.0.6\" }
         let compat_with_example_only = "# Compatibility\n\n## Current matrix\n\n| soroban-testkit | soroban-sdk |\n|---|---|\n| 0.1.0 | 27.0.5 |\n\n## Examples\n\nUse `soroban-sdk = \"27.0.6\"` for newer versions.";
         let findings = check_compatibility_lists_sdk(compat_with_example_only, "27.0.6");
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].contains("current matrix"));
+        assert!(findings[0].message.contains("current matrix"));
     }
 
     #[test]
@@ -606,5 +783,32 @@ version = \"0.1.0\"
         let manifest = "[workspace.package]\nversion=\"0.1.0\"\n";
         let v = extract_workspace_version(manifest).unwrap();
         assert_eq!(v, "0.1.0");
+    }
+
+    #[test]
+    fn json_report_has_empty_findings_for_a_passing_workspace() {
+        // The real workspace manifest fixture shape used above satisfies
+        // every field check; render the JSON verdict for it.
+        let findings = check_workspace_field_set(WORKSPACE_MANIFEST, "repository")
+            .into_iter()
+            .chain(check_workspace_field_set(WORKSPACE_MANIFEST, "license"))
+            .chain(check_changelog_has_version(CHANGELOG, "0.1.0"))
+            .collect::<Vec<_>>();
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn json_report_contains_both_invalid_fields_together() {
+        let manifest = "[workspace.package]\nversion = \"0.1.0\"\nrepository = \"\"\nlicense = \"  \"\n";
+        let findings = check_workspace_field_set(manifest, "repository")
+            .into_iter()
+            .chain(check_workspace_field_set(manifest, "license"))
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), 2);
+        let fields: Vec<_> = findings.iter().filter_map(|f| f.field.clone()).collect();
+        assert_eq!(
+            fields,
+            vec!["repository".to_owned(), "license".to_owned()]
+        );
     }
 }

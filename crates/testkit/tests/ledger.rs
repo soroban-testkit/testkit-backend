@@ -266,3 +266,13 @@ fn protocol_version_fixture_survives_scopes_checkpoints_and_reset() {
     env.reset();
     assert_eq!(env.env().ledger().get().protocol_version, current);
 }
+#[test] fn ledger_clock_helpers_cover_checkpoint_invariance_try_at_and_deadlines() {
+    let env = TestEnv::new().with_ledger_close_interval(5); env.warp_to(10);
+    let cp = env.checkpoint(); let snap = (cp.info().protocol_version, cp.info().base_reserve, cp.info().min_temp_entry_ttl, cp.info().min_persistent_entry_ttl, cp.info().max_entry_ttl);
+    env.env().ledger().with_mut(|li| { li.base_reserve += 1; li.max_entry_ttl += 10; }); assert_eq!((cp.info().protocol_version, cp.info().base_reserve, cp.info().min_temp_entry_ttl, cp.info().min_persistent_entry_ttl, cp.info().max_entry_ttl), snap);
+    assert_eq!(env.assert_clock_unchanged(|| 42), 42);
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| env.assert_clock_unchanged(|| env.env().ledger().with_mut(|li| li.timestamp += 1)))).is_err());
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| env.assert_clock_unchanged(|| env.env().ledger().with_mut(|li| li.sequence_number += 1)))).is_err());
+    let mut ran = false; assert!(env.try_at(u64::MAX, || ran = true).is_err() && !ran); env.env().ledger().with_mut(|li| li.timestamp = 100); assert!(env.try_at(0, || ran = true).is_err() && !ran); env.restore_checkpoint(cp); assert_eq!(env.try_at(20, || env.now()).unwrap(), 20);
+    assert_eq!((env.ledgers_until(9).unwrap(), env.ledgers_until(10).unwrap(), env.ledgers_until(11).unwrap(), env.ledgers_until(20).unwrap()), ((0, 10), (0, 10), (1, 15), (2, 20))); assert!(env.ledgers_until(u64::MAX).is_err()); assert_eq!(clock(&env), (10, 2));
+}

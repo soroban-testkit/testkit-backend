@@ -156,6 +156,18 @@ impl Vault {
         recipients.len()
     }
 
+    /// Fixture for verifying that limits probes and final measurements use
+    /// identical lengths for correlated vector inputs.
+    pub fn paired_batch(env: Env, left: Vec<Address>, right: Vec<Address>) -> u32 {
+        if left.len() != right.len() {
+            panic!("paired vectors must have equal lengths");
+        }
+        for (left, right) in left.iter().zip(right.iter()) {
+            env.storage().persistent().set(&left, &right);
+        }
+        left.len()
+    }
+
     /// Set the trusted Treasury contract address used by `delegate_payout`.
     /// Only the owner may set it; this is the authorization root for the
     /// cross-contract call chain below.

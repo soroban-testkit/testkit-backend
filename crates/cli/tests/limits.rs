@@ -1021,6 +1021,43 @@ fn limits_co_ramp_shown_in_stdout_summary() {
     );
 }
 
+#[test]
+fn limits_measures_the_same_correlated_vector_lengths_as_probes() {
+    let wasm = ensure_vault_wasm();
+    let output = run(&[
+        "limits",
+        "--contract",
+        wasm.to_str().unwrap(),
+        "--fn",
+        "paired_batch",
+        "--ramp",
+        "left",
+        "--co-ramp",
+        "right",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout: {stdout}");
+    assert!(stdout.contains("last successful left (+ right)"), "{stdout}");
+}
+
+#[test]
+fn limits_preset_only_arguments_reach_isolated_probes() {
+    let wasm = ensure_vault_wasm();
+    let output = run(&[
+        "limits",
+        "--contract",
+        wasm.to_str().unwrap(),
+        "--preset",
+        "batch-payout",
+        "--max-probes",
+        "1",
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("--max-probes limit (1)"), "{stderr}");
+    assert!(!stderr.contains("failed even at the smallest ramp value"), "{stderr}");
+}
+
 // ---- Issue #369: maximum probe count protection ----
 
 #[test]

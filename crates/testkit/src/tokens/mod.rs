@@ -53,5 +53,6 @@ mod sac;
 
 pub use sac::{
     base_to_whole_units, base_to_whole_units_exact, whole_to_base_units, BalanceDeltaAllocation,
-    MintAllocation, TestToken, TokenDiff, TokenMetadata, TokenSet, TokenSnapshot,
+    MintAllocation, PortfolioSnapshot, TestToken, TokenDiff, TokenMetadata, TokenSet,
+    TokenSnapshot,
 };

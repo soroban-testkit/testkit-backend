@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -263,6 +263,29 @@ impl EnvMetadata {
 struct LabelStore {
     address_to_label: Vec<(Address, String)>,
     label_to_address: HashMap<String, Address>,
+    label_positions: HashMap<String, u64>,
+}
+
+impl LabelStore {
+    /// Evict every label whose address was generated at generator offset `>= position`,
+    /// preserving earlier labels and preventing generator rewinds from aliasing
+    /// two labels onto the same replayed address.
+    fn truncate_from(&mut self, position: u64) {
+        let evicted: Vec<String> = self
+            .label_positions
+            .iter()
+            .filter_map(|(label, &pos)| (pos >= position).then(|| label.clone()))
+            .collect();
+        for label in evicted {
+            self.label_positions.remove(&label);
+            if let Some(addr) = self.label_to_address.remove(&label) {
+                self.address_to_label
+                    .retain(|(existing_addr, existing_label)| {
+                        !(existing_addr == &addr && existing_label == &label)
+                    });
+            }
+        }
+    }
 }
 
 /// A wrapper around [`soroban_sdk::Env`] that carries testkit state
@@ -279,7 +302,8 @@ struct LabelStore {
 /// Generated addresses in `TestEnv` can optionally have human-readable labels:
 ///
 /// - **When a label is provided** (via [`TestEnv::address_with_label`] or [`TestEnv::address_labeled`]):
-///   The generated address is associated with the given label string. The label can be inspected
+///   Leading and trailing whitespace is removed, while interior whitespace is preserved. The
+///   normalized label is associated with the generated address and can be inspected
 ///   using [`TestEnv::label_of`], and the address can be looked up by label using [`TestEnv::address_for_label`].
 /// - **When no label is provided** (via [`TestEnv::address`]): Address generation behavior is
 ///   unchanged; a fresh random address is generated without any associated label.
@@ -314,6 +338,10 @@ pub struct TestEnv {
     // testutils generator) means raw handles obtained through `env()` can
     // never shift the sequence `TestEnv::address()` issues from.
     address_counter: Cell<u64>,
+    // Separate deterministic stream for account-type addresses (issue #678).
+    // Kept independent so account-address generation does not affect the
+    // existing contract-address sequence.
+    account_address_counter: Cell<u64>,
     labels: Mutex<LabelStore>,
 }
 
@@ -490,21 +518,18 @@ impl<F: TestFixture> FixtureBuilder<F> {
 
     /// Attempt to build the configured fixture, returning [`TestkitError::Misuse`] if validation fails.
     pub fn try_build(self) -> Result<F, TestkitError> {
-        let mut env = match self.seed {
-            Some(seed) => TestEnv::with_seed(seed),
-            None => TestEnv::new(),
-        };
-
-        if self.ledger_defaults.timestamp.is_some()
+        let has_ledger_overrides = self.ledger_defaults.timestamp.is_some()
             || self.ledger_defaults.sequence_number.is_some()
             || self.ledger_defaults.protocol_version.is_some()
-            || self.ledger_defaults.base_reserve.is_some()
-        {
-            env = TestEnv::with_ledger_defaults(self.ledger_defaults);
-            if let Some(seed) = self.seed {
-                env.seed = seed;
+            || self.ledger_defaults.base_reserve.is_some();
+        let mut env = match (self.seed, has_ledger_overrides) {
+            (Some(seed), true) => {
+                TestEnv::with_ledger_defaults_and_seed(self.ledger_defaults, seed)
             }
-        }
+            (Some(seed), false) => TestEnv::with_seed(seed),
+            (None, true) => TestEnv::with_ledger_defaults(self.ledger_defaults),
+            (None, false) => TestEnv::new(),
+        };
 
         if let Some(ci) = self.close_interval_secs {
             if ci == 0 {
@@ -515,14 +540,24 @@ impl<F: TestFixture> FixtureBuilder<F> {
             env.set_close_interval_override(ci);
         }
 
-        for label in self.labels {
+        let mut normalized = Vec::with_capacity(self.labels.len());
+        let mut seen = std::collections::HashSet::with_capacity(self.labels.len());
+        for label in &self.labels {
             let trimmed = label.trim();
             if trimmed.is_empty() {
                 return Err(TestkitError::misuse(
                     "address label cannot be empty or whitespace-only",
                 ));
             }
-            env.address_with_label(trimmed);
+            if !seen.insert(trimmed.to_string()) {
+                return Err(TestkitError::misuse(format!(
+                    "duplicate fixture account label '{trimmed}'"
+                )));
+            }
+            normalized.push(trimmed.to_string());
+        }
+        for label in normalized {
+            env.address_with_label(&label);
         }
 
         Ok(F::from_env(env))
@@ -581,6 +616,7 @@ impl TestEnv {
             close_interval_secs: None,
             ledger_defaults: LedgerDefaults::default(),
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -612,6 +648,7 @@ impl TestEnv {
             close_interval_secs: None,
             ledger_defaults: defaults,
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -642,6 +679,7 @@ impl TestEnv {
             close_interval_secs: None,
             ledger_defaults: defaults,
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -698,6 +736,7 @@ impl TestEnv {
             close_interval_secs: self.close_interval_secs,
             ledger_defaults: self.ledger_defaults.clone(),
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -744,10 +783,19 @@ impl TestEnv {
     pub fn reset(&mut self) {
         self.env = Self::fresh_env_with_defaults(&self.ledger_defaults);
         self.address_counter.set(0);
+ fix/label-reset-batch-preflight-handover-fixture
+        // Replace the store rather than clearing it through the lock: a
+        // panic while the lock was held (for example a duplicate label
+        // caught with catch_unwind) poisons it, and stale labels must not
+        // survive the reset either way.
+        self.labels = Mutex::new(LabelStore::default());
+
         if let Ok(store) = self.labels.get_mut() {
             store.address_to_label.clear();
             store.label_to_address.clear();
+            store.label_positions.clear();
         }
+ main
     }
 
     /// Build the raw SDK environment every `TestEnv` starts from. Shared by
@@ -884,10 +932,10 @@ impl TestEnv {
     ///
     /// # User-facing behavior
     ///
-    /// - **When a label is provided**: Generates a fresh address, registers the label
-    ///   association in this environment, and returns the address. The label can
-    ///   subsequently be retrieved via [`TestEnv::label_of`], and the address can be
-    ///   looked up via [`TestEnv::address_for_label`].
+    /// - **When a label is provided**: Generates a fresh address and registers it under
+    ///   the label after removing leading and trailing whitespace. Interior whitespace
+    ///   is preserved. Lookups through [`TestEnv::address_for_label`] apply the same
+    ///   normalization.
     /// - **When no label is provided** (via [`TestEnv::address`]): Existing address
     ///   generation behavior is preserved; the address is generated without any label.
     /// - **Label exposure**: Labels are represented as `&str` / `String` values and exposed
@@ -910,8 +958,8 @@ impl TestEnv {
     /// assert_eq!(env.address_for_label("alice"), Some(alice));
     /// ```
     pub fn address_with_label(&self, label: &str) -> Address {
-        let trimmed = label.trim();
-        if trimmed.is_empty() {
+        let label = label.trim();
+        if label.is_empty() {
             panic!(
                 "{}",
                 TestkitError::Misuse(
@@ -926,19 +974,26 @@ impl TestEnv {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if store.label_to_address.contains_key(label) {
-            panic!(
-                "{}",
-                TestkitError::Misuse(format!("address label '{label}' is already in use"))
-            );
+            return Err(TestkitError::Misuse(format!(
+                "address label '{label}' is already in use"
+            )));
         }
 
+        let pos = self.address_counter.get();
         let addr = self.address();
+        // Defense-in-depth: ensure a replayed address never retains a stale reverse mapping.
+        if let Some(idx) = store.address_to_label.iter().position(|(a, _)| a == &addr) {
+            let (_, stale_label) = store.address_to_label.remove(idx);
+            store.label_to_address.remove(&stale_label);
+            store.label_positions.remove(&stale_label);
+        }
         store
             .address_to_label
             .push((addr.clone(), label.to_string()));
         store
             .label_to_address
             .insert(label.to_string(), addr.clone());
+        store.label_positions.insert(label.to_string(), pos);
         addr
     }
 
@@ -983,8 +1038,9 @@ impl TestEnv {
 
     /// Look up a generated address by its human-readable label, if any.
     ///
-    /// Returns `Some(address)` if an address was generated with `label`, or `None`
-    /// if no address in this environment has that label.
+    /// Leading and trailing whitespace is removed from `label` before lookup;
+    /// interior whitespace remains significant. Returns `Some(address)` if a
+    /// matching label exists, or `None` otherwise.
     ///
     /// # Example
     ///
@@ -1001,7 +1057,7 @@ impl TestEnv {
             .labels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        store.label_to_address.get(label).cloned()
+        store.label_to_address.get(label.trim()).cloned()
     }
 
     /// Alias for [`TestEnv::address_for_label`].
@@ -1036,7 +1092,11 @@ impl TestEnv {
         self.try_addresses(n).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// Return an infinite iterator yielding fresh, distinct [`Address`] values.
+    /// Return an iterator yielding fresh, distinct [`Address`] values.
+    ///
+    /// Address iterators and their clones share this environment's address stream.
+    /// After the counter reaches `u64::MAX`, another address request panics with
+    /// [`TestkitError::Misuse`] instead of reporting exhaustion as `None`.
     ///
     /// # Example
     ///
@@ -1074,6 +1134,9 @@ impl TestEnv {
     /// Returns a [`TestkitError::Misuse`] if:
     /// - `n == 0`: requesting zero addresses indicates a test setup error.
     /// - `n > MAX_ADDRESS_BATCH_SIZE`: batch size exceeds the allowed threshold.
+    /// - fewer than `n` addresses remain before the stream is exhausted. The
+    ///   check runs before any address is drawn, so a failed call leaves the
+    ///   generator position unchanged.
     ///
     /// # Example
     ///
@@ -1098,6 +1161,12 @@ impl TestEnv {
                 "requested address batch size {n} exceeds the maximum limit of {MAX_ADDRESS_BATCH_SIZE}"
             )));
         }
+        let remaining = u64::MAX - self.address_counter.get();
+        if u64::try_from(n).unwrap_or(u64::MAX) > remaining {
+            return Err(TestkitError::Misuse(format!(
+                "address counter exhausted: requested {n} addresses but only {remaining} remain in this TestEnv's stream"
+            )));
+        }
         Ok((0..n).map(|_| self.address()).collect())
     }
 
@@ -1105,7 +1174,8 @@ impl TestEnv {
     ///
     /// # Errors
     ///
-    /// Returns [`TestkitError::Misuse`] if `n == 0` or `n > MAX_ADDRESS_BATCH_SIZE`.
+    /// Returns [`TestkitError::Misuse`] if `n == 0`, `n > MAX_ADDRESS_BATCH_SIZE`,
+    /// or fewer than `n` addresses remain in the stream.
     ///
     /// # Example
     ///
@@ -1232,18 +1302,17 @@ impl TestEnv {
     /// assert!(env.try_actors(&["alice", "alice"]).is_err());
     /// ```
     pub fn try_actors(&self, names: &[&str]) -> Result<Vec<Actor>, TestkitError> {
-        for (i, &name) in names.iter().enumerate() {
+        let mut seen = HashSet::with_capacity(names.len());
+        for &name in names {
             if name.trim().is_empty() {
                 return Err(TestkitError::Misuse(
                     "actor name cannot be empty or only whitespace".into(),
                 ));
             }
-            for &earlier in &names[..i] {
-                if earlier == name {
-                    return Err(TestkitError::Misuse(format!(
-                        "duplicate actor name {name:?} in batch request"
-                    )));
-                }
+            if !seen.insert(name) {
+                return Err(TestkitError::Misuse(format!(
+                    "duplicate actor name {name:?} in batch request"
+                )));
             }
         }
         Ok(names
@@ -1271,6 +1340,102 @@ impl TestEnv {
     /// ```
     pub fn seed(&self) -> u64 {
         self.seed
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Issue #681 — seeded child environment from a scenario name
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// Derive a child seed from this environment's seed and a scenario name.
+    ///
+    /// The derivation is stable: given the same parent seed and the same
+    /// `scenario` string, every call returns the same `u64` regardless of
+    /// the order in which scenarios are enumerated. It uses FNV-1a over the
+    /// name bytes mixed with the parent seed so that two scenarios with
+    /// different names always produce different child seeds, and two parent
+    /// environments with different seeds produce different child seeds for
+    /// the same name.
+    ///
+    /// This is a pure computation — it does not build a [`TestEnv`] — so it
+    /// leaves the parent's ledger clock, address counter, and labels
+    /// completely untouched. Pass the returned seed to
+    /// [`TestEnv::with_seed`] (or [`TestEnv::with_ledger_defaults_and_seed`])
+    /// to build the child environment.
+    ///
+    /// # Algorithm
+    ///
+    /// ```text
+    /// seed = FNV-1a(parent_seed_bytes ++ scenario_bytes)
+    /// ```
+    ///
+    /// where `parent_seed_bytes` is the parent seed in little-endian and
+    /// `FNV-1a` uses the standard 64-bit FNV offset basis and prime. The
+    /// algorithm is documented here and will not change between patch
+    /// releases; changing it would be a breaking change.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let parent = TestEnv::with_seed(42);
+    /// let (counter_before, now_before) = (parent.generator_position(), parent.now());
+    ///
+    /// let seed_a = parent.scenario_seed("transfer_happy_path");
+    /// let seed_b = parent.scenario_seed("transfer_insufficient_funds");
+    /// let seed_a2 = parent.scenario_seed("transfer_happy_path");
+    ///
+    /// // Same name → same seed, different names → different seeds.
+    /// assert_eq!(seed_a, seed_a2);
+    /// assert_ne!(seed_a, seed_b);
+    ///
+    /// // The parent is untouched.
+    /// assert_eq!(parent.generator_position(), counter_before);
+    /// assert_eq!(parent.now(), now_before);
+    ///
+    /// // Build child environments from the derived seeds.
+    /// let child_a1 = TestEnv::with_seed(seed_a);
+    /// let child_a2 = TestEnv::with_seed(seed_a);
+    /// assert_eq!(child_a1.address(), child_a2.address());
+    /// ```
+    pub fn scenario_seed(&self, scenario: &str) -> u64 {
+        derive_scenario_seed(self.seed, scenario)
+    }
+
+    /// Build a child [`TestEnv`] whose seed is deterministically derived from
+    /// this environment's seed and `scenario`.
+    ///
+    /// This is a convenience wrapper around [`TestEnv::scenario_seed`] and
+    /// [`TestEnv::with_seed`]. The parent's ledger clock, address counter,
+    /// and labels are not affected.
+    ///
+    /// Two scenarios with different names always produce independent child
+    /// environments. Reordering a list of scenarios never changes the child
+    /// seed for a given name.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let parent = TestEnv::with_seed(1);
+    ///
+    /// // Order does not affect the seed.
+    /// let child_a_first  = parent.child_env_from_scenario("scenario_a");
+    /// let child_b_first  = parent.child_env_from_scenario("scenario_b");
+    ///
+    /// let child_b_second = parent.child_env_from_scenario("scenario_b");
+    /// let child_a_second = parent.child_env_from_scenario("scenario_a");
+    ///
+    /// // Both orderings produce the same first address for each named scenario.
+    /// assert_eq!(child_a_first.address(), child_a_second.address());
+    /// assert_eq!(child_b_first.address(), child_b_second.address());
+    ///
+    /// // The parent is untouched.
+    /// assert_eq!(parent.generator_position(), 0);
+    /// ```
+    pub fn child_env_from_scenario(&self, scenario: &str) -> TestEnv {
+        TestEnv::with_seed(self.scenario_seed(scenario))
     }
 
     /// The ledger close interval configured for this environment, if any.
@@ -1381,6 +1546,88 @@ impl TestEnv {
         FixtureBuilder::new()
     }
 
+    /// Generate a deterministic account-type address from this environment's stream.
+    ///
+    /// Unlike [`TestEnv::address`], which returns a contract (`ScAddress::Contract`)
+    /// address, this returns an account (`ScAddress::Account`) address derived from the
+    /// same seed/counter discipline. It uses a separate per-environment counter so
+    /// drawing account addresses does not shift the existing contract-address stream
+    /// (and vice versa).
+    pub fn account_address(&self) -> Address {
+        let next = match self.account_address_counter.get().checked_add(1) {
+            Some(next) => next,
+            None => panic!(
+                "{}",
+                TestkitError::misuse(
+                    "account address counter exhausted: this TestEnv has already issued u64::MAX account addresses"
+                )
+            ),
+        };
+        self.account_address_counter.set(next);
+        let mut bytes = [0u8; 32];
+        // Namespace differs from contract-address stream to keep streams disjoint.
+        let mut seed_bytes = self.seed.to_be_bytes();
+        seed_bytes[0] ^= 0xA5;
+        bytes[0..8].copy_from_slice(&seed_bytes);
+        bytes[8..16].copy_from_slice(&next.to_be_bytes());
+        use soroban_sdk::xdr::{AccountId, PublicKey, Uint256};
+        let addr = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(bytes))));
+        Address::try_from_val(&self.env, &addr).unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                TestkitError::misuse(format!("failed to construct a generated account address: {e:?}"))
+            )
+        })
+    }
+
+    /// Preview a deterministic contract address at a given 1-based stream position
+    /// without consuming the generator.
+    ///
+    /// Position `1` corresponds to the next value returned by [`TestEnv::address`]
+    /// on a fresh/reset stream. Returns `Err(TestkitError::Misuse)` when `position == 0`.
+    /// Preview does not affect generator position and does not register labels.
+    pub fn try_preview_address(&self, position: u64) -> Result<Address, TestkitError> {
+        if position == 0 {
+            return Err(TestkitError::misuse(
+                "address preview position must be at least 1 (1-based stream position)",
+            ));
+        }
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&self.seed.to_be_bytes());
+        bytes[8..16].copy_from_slice(&position.to_be_bytes());
+        Address::try_from_val(&self.env, &ScAddress::Contract(ContractId(Hash(bytes)))).map_err(
+            |e| TestkitError::misuse(format!("failed to preview generated address: {e:?}")),
+        )
+    }
+
+    /// Panicking variant of [`TestEnv::try_preview_address`].
+    pub fn preview_address(&self, position: u64) -> Address {
+        self.try_preview_address(position)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// List registered address labels in stable insertion order.
+    ///
+    /// Returns owned `(label, address)` pairs for labeled addresses only.
+    /// Anonymous addresses are excluded. The returned list is a snapshot and
+    /// remains usable after later environment changes/reset.
+    pub fn registered_labels(&self) -> Vec<(String, Address)> {
+        let store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store
+            .address_to_label
+            .iter()
+            .map(|(addr, label)| (label.clone(), addr.clone()))
+            .collect()
+    }
+
+    /// Return the current stream position of the seeded account-address generator.
+    pub fn account_generator_position(&self) -> u64 {
+        self.account_address_counter.get()
+    }
+
     /// Return the current stream position of the seeded address generator.
     ///
     /// Every call to [`TestEnv::address`] advances the generator position by 1.
@@ -1417,6 +1664,11 @@ impl TestEnv {
     /// ```
     pub fn reset_generator(&self) {
         self.address_counter.set(0);
+        let mut store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.truncate_from(0);
     }
 
     /// Attempt to reset the seeded generator to the initial position, returning `Ok(())`.
@@ -1456,6 +1708,22 @@ impl TestEnv {
             ));
         }
         self.address_counter.set(position);
+        let mut store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.truncate_from(position);
+        Ok(())
+    }
+
+    /// Reset the account-address generator stream to a specific position.
+    pub fn try_reset_account_generator_to(&self, position: u64) -> Result<(), TestkitError> {
+        if position == u64::MAX {
+            return Err(TestkitError::misuse(
+                "cannot reset account generator to exhausted position u64::MAX",
+            ));
+        }
+        self.account_address_counter.set(position);
         Ok(())
     }
 
@@ -1593,6 +1861,23 @@ fn random_seed() -> u64 {
         .unwrap_or(0);
     let count = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
     nanos ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Derive a child seed from `parent_seed` and a scenario name using FNV-1a.
+///
+/// FNV-1a 64-bit: offset basis `0xcbf2_9ce4_8422_2325`, prime
+/// `0x0000_0100_0000_01b3`. The parent seed bytes (little-endian) are fed
+/// first so that two parents with different seeds always produce different
+/// child seeds for the same scenario name.
+fn derive_scenario_seed(parent_seed: u64, scenario: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in parent_seed.to_le_bytes().iter().chain(scenario.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 /// Maximum number of addresses that can be requested in a single batch.
@@ -1754,11 +2039,15 @@ impl PartialEq<Actor> for Address {
     }
 }
 
-/// An infinite iterator yielding fresh, distinct [`Address`] values on each step.
+/// An iterator yielding fresh, distinct [`Address`] values from its environment's
+/// shared address stream.
 ///
 /// Standard iterator adapters such as [`.take(n)`](Iterator::take) can be chained
 /// directly onto `AddressIter` to produce a stream of addresses without needing
 /// to allocate an intermediate vector.
+/// Clones share the same stream and consume it interleaved. After the counter
+/// reaches `u64::MAX`, another address request panics with
+/// [`TestkitError::Misuse`] rather than returning `None`.
 ///
 /// # Example
 ///
@@ -1833,7 +2122,8 @@ impl<'a> Iterator for AddressIter<'a> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (usize::MAX, None)
+        // Other handles can consume or reset this shared stream between calls.
+        (0, None)
     }
 }
 
@@ -2583,11 +2873,19 @@ mod tests {
         let env = TestEnv::new();
         let iter = env.address_iter();
         let (lower, upper) = iter.size_hint();
-        assert_eq!(lower, usize::MAX);
+        assert_eq!(lower, 0);
         assert_eq!(upper, None);
 
         let mut iter_clone = iter.clone();
         assert!(iter_clone.next().is_some());
+        assert_eq!(iter.size_hint(), (0, None));
+    }
+
+    #[test]
+    fn address_iter_size_hint_is_conservative_at_terminal_position() {
+        let env = TestEnv::new();
+        env.try_reset_generator_to(u64::MAX - 1).unwrap();
+        assert_eq!(env.address_iter().size_hint(), (0, None));
     }
 
     // --- Checked address batch API (#38) --------------------------------

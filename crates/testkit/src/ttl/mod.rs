@@ -61,10 +61,15 @@
 
 mod capabilities;
 mod expiry;
+mod observe;
 
-pub use capabilities::SdkTtlCapabilities;
+pub use capabilities::{SdkTtlCapabilities, TtlCapabilityComparison, TtlSettingChange};
 pub use expiry::{
     ArchivalParameters, StorageKind, TtlSnapshot, TtlTimeline,
     ARCHIVAL_PROTOCOL_CONTRACT_LIFECYCLE, ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH,
     ARCHIVAL_PROTOCOL_STATE_ARCHIVAL,
+};
+pub use observe::{
+    assert_idempotent_renewal, assert_ttl_within, observe_ttl, plan_renewals, IdempotentRenewalError,
+    ObservePhase, RenewalPlan, TtlBoundError, TtlObservation, TtlObserveError,
 };
