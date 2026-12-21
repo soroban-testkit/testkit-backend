@@ -32,13 +32,7 @@ mod fixtures;
 mod matrix;
 
 pub use fixtures::{
- fix/label-reset-batch-preflight-handover-fixture
     try_unauthorized_callers, unauthorized_callers, AdminUserActors, HandoverActors, OwnerActors,
-    PeerActors, RbacActors,
-};
-pub use matrix::{AuthMatrix, CellOutcome, CellResult, MatrixReport};
-
-    unauthorized_callers, AdminUserActors, OwnerActors, PeerActors, QuorumSubsets, RbacActors,
+    PeerActors, QuorumSubsets, RbacActors,
 };
 pub use matrix::{AuthMatrix, CellOutcome, CellResult, MatrixReport, PlannedCell, PolicyPreview};
- main
