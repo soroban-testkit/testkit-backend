@@ -24,6 +24,12 @@ impl Store {
         env.storage().persistent().get(&key)
     }
 
+    /// Extends the persistent entry's TTL to the network maximum, so a test can see a bump.
+    pub fn touch_persistent(env: Env, key: Symbol) {
+        let max = env.storage().max_ttl();
+        env.storage().persistent().extend_ttl(&key, max, max);
+    }
+
     pub fn set_temporary(env: Env, key: Symbol, value: i128) {
         env.storage().temporary().set(&key, &value);
     }
@@ -34,6 +40,14 @@ impl Store {
 
     pub fn set_instance(env: Env, value: i128) {
         env.storage().instance().set(&symbol_short!("v"), &value);
+    }
+
+    pub fn extend_persistent(env: Env, key: Symbol, extend_to: u32) {
+        env.storage().persistent().extend_ttl(&key, extend_to, extend_to);
+    }
+
+    pub fn extend_temporary(env: Env, key: Symbol, extend_to: u32) {
+        env.storage().temporary().extend_ttl(&key, extend_to, extend_to);
     }
 
     pub fn read_instance(env: Env) -> Option<i128> {
@@ -88,6 +102,14 @@ fn a_temporary_entry_is_absent_after_expiry() {
     let client = StoreClient::new(env.env(), &id);
     client.set_temporary(&symbol_short!("t"), &2);
 
+    let timeline = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+    env.advance_ledgers(timeline.ttl_remaining);
+    let at_expiry = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+    assert_eq!(at_expiry.ttl_remaining, 0);
+    assert!(!at_expiry.expired());
+    assert!(!timeline.expired_at(env.sequence()));
+    assert_eq!(client.read_temporary(&symbol_short!("t")), Some(2));
+
     // Temporary storage is deleted, not archived: after expiry the contract
     // must observe the entry as absent.
     env.assert_temporary_expires(
@@ -96,6 +118,8 @@ fn a_temporary_entry_is_absent_after_expiry() {
         || client.read_temporary(&symbol_short!("t")),
         None,
     );
+    assert!(timeline.expired_at(env.sequence()));
+    assert!(at_expiry.expired_at(env.sequence()));
 }
 
 #[test]
@@ -707,4 +731,368 @@ fn capability_guard_composes_with_assert_temporary_expires() {
         || client.read_temporary(&symbol_short!("t")),
         None,
     );
+}
+
+ fix/ttl-expiry-clock-and-checks
+// Issue #701: the before/after helpers move the clock and do not restore it.
+#[test]
+fn assert_runs_before_expiry_leaves_the_clock_one_ledger_before_expiry() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+    let start = env.env().ledger().get().sequence_number;
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+    let expires_at = start + ttl;
+
+    env.assert_runs_before_expiry(&id, StorageKind::Persistent, symbol_short!("p"), || {});
+
+    assert_eq!(env.env().ledger().get().sequence_number, expires_at - 1);
+}
+
+#[test]
+fn assert_runs_after_expiry_leaves_the_clock_one_ledger_past_expiry() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+    let start = env.env().ledger().get().sequence_number;
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+    let expires_at = start + ttl;
+
+    env.assert_runs_after_expiry(&id, StorageKind::Persistent, symbol_short!("p"), || {});
+
+    assert_eq!(env.env().ledger().get().sequence_number, expires_at + 1);
+}
+
+#[test]
+fn a_panicking_before_expiry_callback_leaves_the_clock_at_the_observation_point() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+    let start = env.env().ledger().get().sequence_number;
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.assert_runs_before_expiry(&id, StorageKind::Persistent, symbol_short!("p"), || {
+            panic!("boom")
+        });
+    }));
+
+    assert!(result.is_err(), "the callback panic must propagate");
+    assert_eq!(env.env().ledger().get().sequence_number, start + ttl - 1);
+}
+
+// Issue #700: a missing watched key must not hide the other keys' results.
+#[test]
+fn bump_multi_reports_a_deleted_key_and_keeps_the_others_in_input_order() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("a"), &1);
+    client.set_persistent(&symbol_short!("b"), &1);
+    client.set_persistent(&symbol_short!("c"), &1);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.assert_bumps_ttl_multi(
+            &id,
+            StorageKind::Persistent,
+            &[(symbol_short!("a"), "first"), (symbol_short!("b"), "second"), (symbol_short!("c"), "third")],
+            || {
+                // Remove "a" and "c" is left unchanged; "b" is renewed.
+                env.env().as_contract(&id, || {
+                    env.env().storage().persistent().remove(&symbol_short!("a"));
+                });
+                client.extend_persistent(&symbol_short!("b"), &1_000);
+            },
+        );
+    }));
+
+    let message = panic_text(result.expect_err("the missing and unchanged keys must fail"));
+    assert!(message.contains("first"), "missing key label reported: {message}");
+    assert!(message.contains("third"), "unchanged key label reported: {message}");
+    assert!(!message.contains("second"), "renewed key must not be reported: {message}");
+    let first = message.find("first").unwrap();
+    let third = message.find("third").unwrap();
+    assert!(first < third, "failures reported in input order: {message}");
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else {
+        String::from("<non-string panic>")
+    }
+}
+
+// Issue #698: an extension masked by elapsed ledgers must still be detected.
+#[test]
+fn assert_no_ttl_bump_passes_when_only_ledgers_elapse() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+
+    env.assert_no_ttl_bump(&id, StorageKind::Persistent, symbol_short!("p"), || {
+        env.advance_ledgers(5);
+    });
+}
+
+#[test]
+#[should_panic(expected = "expected the call to NOT extend the Persistent TTL")]
+fn assert_no_ttl_bump_catches_an_extension_masked_by_elapsed_ledgers() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("p"), &1);
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+
+    env.assert_no_ttl_bump(&id, StorageKind::Persistent, symbol_short!("p"), || {
+        env.advance_ledgers(5);
+        // Remaining TTL ends up below the original, but live-until grew by 3.
+        client.extend_persistent(&symbol_short!("p"), &(ttl - 2));
+    });
+}
+
+// Issue #697: the temporary extension check measures to an absolute boundary.
+#[test]
+fn temporary_renewal_that_advances_time_still_defers_expiry_past_the_original_lifetime() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_temporary(&symbol_short!("t"), &1);
+    let original = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+    let target_live_until = original.expires_at_sequence + 2;
+
+    env.assert_temporary_extension_defers_expiry(&id, symbol_short!("t"), || {
+        env.advance_ledgers(5);
+        let now = env.env().ledger().get().sequence_number;
+        client.extend_temporary(&symbol_short!("t"), &(target_live_until - now));
+    });
+}
+
+#[test]
+fn temporary_renewal_without_time_advance_still_defers_expiry() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_temporary(&symbol_short!("t"), &1);
+    let original = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+    let target_live_until = original.expires_at_sequence + 2;
+
+    env.assert_temporary_extension_defers_expiry(&id, symbol_short!("t"), || {
+        let now = env.env().ledger().get().sequence_number;
+        client.extend_temporary(&symbol_short!("t"), &(target_live_until - now));
+    });
+}
+
+#[test]
+#[should_panic(expected = "missed the observation point")]
+fn temporary_extension_check_reports_a_missed_observation_point() {
+
+ fix/issues-708-709-710-712
+// ── #708 / #709 / #710: catalog parity, fallible checks, comparison ──
+
+#[test]
+fn check_ttl_capabilities_empty_requirement_succeeds() {
+    let env = TestEnv::new();
+    assert!(env.check_ttl_capabilities(&[]).is_ok());
+}
+
+#[test]
+fn check_ttl_capabilities_unknown_name_lists_all_valid_names() {
+    let env = TestEnv::new();
+    let err = env
+        .check_ttl_capabilities(&["nope", "ttl_inspection", "also_nope"])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("nope, also_nope"), "{msg}");
+    assert!(msg.contains("ttl_inspection, ttl_extension"), "{msg}");
+}
+
+#[test]
+fn check_ttl_capabilities_reports_each_missing_name_once_in_catalog_order() {
+    let env = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH);
+    let err = env
+        .check_ttl_capabilities(&[
+            "state_archival_settings",
+            "ttl_inspection",
+            "contract_lifecycle",
+            "state_archival_settings",
+        ])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("protocol {ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH}")),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("[contract_lifecycle, state_archival_settings]"),
+        "{msg}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "contract_lifecycle")]
+fn assert_ttl_capabilities_still_panics_on_missing() {
+    let env = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH);
+    env.assert_ttl_capabilities(&["contract_lifecycle"]);
+}
+
+#[test]
+fn compare_identical_snapshots_reports_nothing() {
+    let caps = TestEnv::new().ttl_capabilities();
+    let diff = caps.compare_with(&caps.clone());
+    assert!(diff.gained.is_empty());
+    assert!(diff.lost.is_empty());
+    assert!(diff.changed_settings.is_empty());
+}
+
+#[test]
+fn compare_reports_changed_minimum_persistent_ttl() {
+    let before_env = TestEnv::new();
+    let before = before_env.ttl_capabilities();
+    let changed_env = TestEnv::new();
+    let bumped = before.min_persistent_entry_ttl() + 7;
+    changed_env
+        .env()
+        .ledger()
+        .with_mut(|li| li.min_persistent_entry_ttl = bumped);
+    let after = changed_env.ttl_capabilities();
+
+    let diff = before.compare_with(&after);
+    assert!(diff.gained.is_empty() && diff.lost.is_empty());
+    assert_eq!(
+        diff.changed_settings,
+        vec![soroban_testkit::ttl::TtlSettingChange {
+            setting: "min_persistent_entry_ttl",
+            before: before.min_persistent_entry_ttl(),
+            after: bumped,
+        }]
+    );
+}
+
+#[test]
+fn compare_reports_gained_capabilities_between_protocols() {
+    use soroban_testkit::ttl::ARCHIVAL_PROTOCOL_STATE_ARCHIVAL;
+    let old = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH).ttl_capabilities();
+    let new = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_STATE_ARCHIVAL).ttl_capabilities();
+    let diff = old.compare_with(&new);
+    assert!(diff.gained.contains(&"contract_lifecycle"), "{:?}", diff.gained);
+    assert!(diff.gained.contains(&"state_archival_settings"), "{:?}", diff.gained);
+    assert!(diff.lost.is_empty(), "{:?}", diff.lost);
+
+// ── #699: an empty multi-key assertion is refused before the callback ─────────
+
+#[test]
+fn assert_bumps_ttl_multi_rejects_an_empty_key_list_before_the_callback() {
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let calls = Cell::new(0u32);
+    let keys: [(Symbol, &str); 0] = [];
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        env.assert_bumps_ttl_multi(&id, StorageKind::Persistent, &keys, || calls.set(calls.get() + 1));
+    }));
+
+    assert!(result.is_err(), "an empty key list must be refused");
+    assert_eq!(calls.get(), 0, "the callback must not run for an empty key list");
+    let message = result
+        .unwrap_err()
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains("at least one watched key"), "unclear message: {message}");
+}
+
+#[test]
+fn assert_bumps_ttl_multi_runs_the_callback_once_and_verifies_one_extension() {
+    use std::cell::Cell;
+
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("k"), &1);
+    let calls = Cell::new(0u32);
+
+    env.assert_bumps_ttl_multi(
+        &id,
+        StorageKind::Persistent,
+        &[(symbol_short!("k"), "k")],
+        || {
+            calls.set(calls.get() + 1);
+            client.touch_persistent(&symbol_short!("k"));
+        },
+    );
+
+    assert_eq!(calls.get(), 1, "the callback must run exactly once");
+}
+
+// ── #703: checked snapshot comparison refuses mixed storage kinds ───────────
+
+#[test]
+fn checked_diff_reports_a_negative_delta_for_two_readings_of_one_kind() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("p"), &7);
+
+    let before = env.ttl_snapshot(&id, StorageKind::Persistent, symbol_short!("p"));
+    env.advance_ledgers(10);
+    let after = env.ttl_snapshot(&id, StorageKind::Persistent, symbol_short!("p"));
+
+    assert_eq!(before.checked_diff(&after).unwrap(), -10);
+    assert_eq!(before.checked_diff(&after).unwrap(), before.diff(&after));
+}
+
+#[test]
+fn checked_diff_names_both_kinds_when_they_differ() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("p"), &7);
+    client.set_temporary(&symbol_short!("t"), &7);
+
+    let persistent = env.ttl_snapshot(&id, StorageKind::Persistent, symbol_short!("p"));
+    let temporary = env.ttl_snapshot(&id, StorageKind::Temporary, symbol_short!("t"));
+
+    let err = persistent.checked_diff(&temporary).unwrap_err().to_string();
+    assert!(err.contains("Persistent"), "missing Persistent in: {err}");
+    assert!(err.contains("Temporary"), "missing Temporary in: {err}");
+}
+
+// ── #702: expire advances the shared clock, it does not pick entries ────────
+
+#[test]
+fn expire_advances_past_max_entry_ttl_and_takes_every_kind_with_it() {
+ main
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_temporary(&symbol_short!("t"), &1);
+ fix/ttl-expiry-clock-and-checks
+    let original = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+
+    env.assert_temporary_extension_defers_expiry(&id, symbol_short!("t"), || {
+        env.advance_ledgers(original.ttl_remaining + 5);
+    });
+
+    client.set_persistent(&symbol_short!("p"), &2);
+    client.touch_persistent(&symbol_short!("p"));
+
+    let max_entry_ttl = env.archival_parameters().max_entry_ttl;
+    let before = env.env().ledger().sequence();
+    env.expire(StorageKind::Temporary);
+    let after = env.env().ledger().sequence();
+
+    // The step follows the runtime max_entry_ttl, not a hardcoded number.
+    assert_eq!(after - before, max_entry_ttl + 1);
+    // Expiring one kind does not spare the other: the persistent entry is gone too.
+    assert!(env
+        .try_ttl_of(&id, StorageKind::Persistent, symbol_short!("p"))
+        .is_err());
+ main
+ main
 }

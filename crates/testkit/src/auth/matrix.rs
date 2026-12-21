@@ -11,6 +11,7 @@ struct EntryPointSpec<'a> {
     // Optional per-cell error expectations. This lets callers assert the
     // contract returned the right authorization error, not merely any error.
     expected_errors: Vec<(Address, String)>,
+    expected_contract_errors: Vec<(Address, u32)>,
     invoke: InvokeFn<'a>,
 }
 
@@ -109,8 +110,15 @@ impl<'a> AuthMatrix<'a> {
                     .expected_errors
                     .iter()
                     .find(|(address, _)| address == &actor)
-                    .map(|(_, error)| error.as_str())
-                    .unwrap_or("");
+                    .map(|(_, error)| error.clone())
+                    .or_else(|| {
+                        entry
+                            .expected_contract_errors
+                            .iter()
+                            .find(|(address, _)| address == &actor)
+                            .map(|(_, code)| format!("contract error code {code}"))
+                    })
+                    .unwrap_or_default();
                 let actor_text = format!("{actor:?}");
                 let fields = [
                     entry.name.as_str(),
@@ -121,7 +129,7 @@ impl<'a> AuthMatrix<'a> {
                     } else {
                         "false"
                     },
-                    expected_error,
+                    expected_error.as_str(),
                 ];
                 csv.push_str(
                     &fields
@@ -139,6 +147,43 @@ impl<'a> AuthMatrix<'a> {
     /// Alias for to_csv.
     pub fn csv_report(&self) -> String {
         self.to_csv()
+    }
+
+    /// Build a read-only preview of the authorization policy grid without
+    /// executing any entry-point callbacks.
+    ///
+    /// Cells appear in the exact evaluation order of [`AuthMatrix::report`]:
+    /// entry-point registration order, then known-actor first-seen order.
+    pub fn preview(&self) -> PolicyPreview {
+        let known_actors = self.known_actors();
+        let mut cells = Vec::with_capacity(self.entry_points.len() * known_actors.len());
+        for entry in &self.entry_points {
+            for actor in &known_actors {
+                let expected_error = entry
+                    .expected_errors
+                    .iter()
+                    .find(|(address, _)| address == actor)
+                    .map(|(_, error)| error.clone());
+                let expected_error = expected_error.or_else(|| {
+                    entry
+                        .expected_contract_errors
+                        .iter()
+                        .find(|(address, _)| address == actor)
+                        .map(|(_, code)| format!("contract error code {code}"))
+                });
+                cells.push(PlannedCell {
+                    entry_point: entry.name.clone(),
+                    actor: actor.clone(),
+                    role: self.role_name(actor).to_string(),
+                    allowed: entry.allowed.contains(actor),
+                    expected_error,
+                });
+            }
+        }
+        PolicyPreview {
+            cells,
+            known_actors,
+        }
     }
     /// Register a privileged entry point: its name (for failure messages),
     /// the addresses permitted to call it, and a closure that attempts the
@@ -172,6 +217,7 @@ impl<'a> AuthMatrix<'a> {
             name: name.to_string(),
             allowed: allowed.to_vec(),
             expected_errors: Vec::new(),
+            expected_contract_errors: Vec::new(),
             invoke: Box::new(invoke),
         });
         self
@@ -220,6 +266,31 @@ impl<'a> AuthMatrix<'a> {
             expected_errors: expected_errors
                 .iter()
                 .map(|(address, error)| (address.clone(), (*error).to_string()))
+                .collect(),
+            expected_contract_errors: Vec::new(),
+            invoke: Box::new(invoke),
+        });
+        self
+    }
+
+    /// Register an entry point with exact contract error-code expectations
+    /// for selected caller cells. Unlike text expectations, this only matches
+    /// a returned Soroban contract error with the exact code; host errors and
+    /// panics never satisfy it.
+    pub fn entry_point_with_expected_contract_errors(
+        mut self,
+        name: &str,
+        allowed: &[Address],
+        expected_errors: &[(Address, u32)],
+        invoke: impl Fn(&Address) -> Result<(), soroban_sdk::Error> + 'a,
+    ) -> Self {
+        self.entry_points.push(EntryPointSpec {
+            name: name.to_string(),
+            allowed: allowed.to_vec(),
+            expected_errors: Vec::new(),
+            expected_contract_errors: expected_errors
+                .iter()
+                .map(|(address, code)| (address.clone(), *code))
                 .collect(),
             invoke: Box::new(invoke),
         });
@@ -353,9 +424,15 @@ impl<'a> AuthMatrix<'a> {
                 // from an earlier cell (or from test setup) may leak into it.
                 self.reset_auth();
                 // A panic must not prevent later callers from being checked.
-                let observed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (ep.invoke)(addr)
-                })) {
+                let invocation =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ep.invoke)(addr)));
+                let observed_contract_error = match &invocation {
+                    Ok(Err(error)) if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) => {
+                        Some(error.get_code())
+                    }
+                    _ => None,
+                };
+                let observed = match invocation {
                     Ok(Ok(())) => CellOutcome::Succeeded,
                     Ok(Err(error)) => CellOutcome::Failed(format!("{error:?}")),
                     Err(payload) => CellOutcome::Panicked(panic_summary(payload.as_ref())),
@@ -368,10 +445,19 @@ impl<'a> AuthMatrix<'a> {
                     .iter()
                     .find(|(actor, _)| actor == addr)
                     .map(|(_, text)| text.clone());
+                let expected_contract_error = ep
+                    .expected_contract_errors
+                    .iter()
+                    .find(|(actor, _)| actor == addr)
+                    .map(|(_, code)| *code);
                 let matches = if allowed {
-                    observed.is_success() && expected_error.is_none()
+                    observed.is_success()
+                        && expected_error.is_none()
+                        && expected_contract_error.is_none()
                 } else {
                     !observed.is_success()
+                        && expected_contract_error
+                            .is_none_or(|expected| observed_contract_error == Some(expected))
                         && expected_error.as_deref().is_none_or(|expected| {
                             observed
                                 .error_text()
@@ -384,7 +470,9 @@ impl<'a> AuthMatrix<'a> {
                     caller: addr.clone(),
                     role: self.role_name(addr).to_string(),
                     allowed,
-                    expected_error,
+                    expected_error: expected_error.or_else(|| {
+                        expected_contract_error.map(|code| format!("contract error code {code}"))
+                    }),
                     observed,
                     matches,
                 });
@@ -486,6 +574,61 @@ fn panic_summary(payload: &(dyn std::any::Any + Send)) -> String {
         .or_else(|| payload.downcast_ref::<&str>().copied())
         .unwrap_or("non-string panic payload");
     message.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// One planned `(entry_point, actor)` check produced by [`AuthMatrix::preview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedCell {
+    /// Entry-point name as registered on the matrix.
+    pub entry_point: String,
+    /// Actor address that will be checked.
+    pub actor: Address,
+    /// Optional human-readable role attached via [`AuthMatrix::role`] (empty if unset).
+    pub role: String,
+    /// Whether this actor is expected to be permitted (`true`) or denied (`false`).
+    pub allowed: bool,
+    /// Optional expected error substring for denied calls.
+    pub expected_error: Option<String>,
+}
+
+/// Read-only authorization policy plan produced by [`AuthMatrix::preview`]
+/// without invoking any entry-point callbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPreview {
+    cells: Vec<PlannedCell>,
+    known_actors: Vec<Address>,
+}
+
+impl PolicyPreview {
+    /// All planned cells in exact evaluation order.
+    pub fn cells(&self) -> &[PlannedCell] {
+        &self.cells
+    }
+
+    /// Known actors that will be evaluated, in first-seen order.
+    pub fn known_actors(&self) -> &[Address] {
+        &self.known_actors
+    }
+
+    /// Number of planned cells expected to succeed.
+    pub fn permitted_count(&self) -> usize {
+        self.cells.iter().filter(|cell| cell.allowed).count()
+    }
+
+    /// Number of planned cells expected to be denied.
+    pub fn denied_count(&self) -> usize {
+        self.cells.iter().filter(|cell| !cell.allowed).count()
+    }
+
+    /// Total number of planned cells.
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Returns `true` when there are no planned cells.
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
 }
 
 /// What a matrix cell observed when its entry point was invoked.
@@ -1116,6 +1259,66 @@ mod tests {
                 },
             )
             .assert_enforced();
+    }
+
+    #[test]
+    fn expected_contract_errors_match_exact_codes_only() {
+        let env = TestEnv::new();
+        let allowed = env.address();
+        let code_one = env.address();
+        let code_ten = env.address();
+        let allowed_caller = allowed.clone();
+        let code_one_caller = code_one.clone();
+        AuthMatrix::new(&env)
+            .entry_point_with_expected_contract_errors(
+                "role_guard",
+                std::slice::from_ref(&allowed),
+                &[(code_one.clone(), 1), (code_ten.clone(), 10)],
+                move |caller| {
+                    if *caller == allowed_caller {
+                        Ok(())
+                    } else if *caller == code_one_caller {
+                        Err(soroban_sdk::Error::from_contract_error(1))
+                    } else {
+                        Err(soroban_sdk::Error::from_contract_error(10))
+                    }
+                },
+            )
+            .assert_enforced();
+    }
+
+    #[test]
+    fn expected_contract_error_does_not_match_host_error_or_panic_text() {
+        let env = TestEnv::new();
+        let allowed = env.address();
+        let host_error = env.address();
+        let panic = env.address();
+        let allowed_caller = allowed.clone();
+        let host_error_caller = host_error.clone();
+        let panic_caller = panic.clone();
+        let report = AuthMatrix::new(&env)
+            .entry_point_with_expected_contract_errors(
+                "role_guard",
+                std::slice::from_ref(&allowed),
+                &[(host_error.clone(), 1), (panic.clone(), 1)],
+                move |caller| {
+                    if *caller == allowed_caller {
+                        Ok(())
+                    } else if *caller == host_error_caller {
+                        Err(soroban_sdk::Error::from_type_and_code(
+                            soroban_sdk::xdr::ScErrorType::Auth,
+                            soroban_sdk::xdr::ScErrorCode::InvalidAction,
+                        ))
+                    } else if *caller == panic_caller {
+                        panic!("contract error code 1")
+                    } else {
+                        Err(soroban_sdk::Error::from_contract_error(1))
+                    }
+                },
+            )
+            .report();
+        assert!(!report.is_enforced());
+        assert_eq!(report.violations().len(), 2);
     }
 
     #[test]

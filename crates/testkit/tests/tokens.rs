@@ -7,6 +7,9 @@
 //! - **base units** (stroops, `10^7` per whole unit) — `mint_raw`, `balance`,
 //!   `assert_balance`, `total_tracked`.
 
+use std::cell::Cell;
+use std::panic::{self, AssertUnwindSafe};
+
 use soroban_sdk::token::TokenClient;
 use soroban_testkit::core::TestEnv;
 use soroban_testkit::tokens::{
@@ -330,4 +333,406 @@ fn token_set_funds_several_assets_and_asserts_them_together() {
 
     tokens.assert_balances(&alice, [("USDC", 100_000_000), ("EURC", 100_000_005)]);
     assert_eq!(tokens.token("USDC").tracked_holders(), vec![alice]);
+}
+
+ fix/tokens-717-718-719-720
+// ---------------------------------------------------------------------------
+// #717: transfer-only recipients are not tracked holders; snapshots show them.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn transfer_recipient_is_not_a_tracked_holder_but_appears_in_an_explicit_snapshot() {
+
+ fix/tokens-batch-and-diff-guards
+#[test]
+fn batch_mint_overflow_is_rejected_before_any_mint() {
+ main
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let bob = env.address();
+
+ fix/tokens-717-718-719-720
+    token.mint_raw(&alice, 100);
+    let before = token.snapshot_accounts([&alice, &bob]);
+
+    env.env().mock_all_auths_allowing_non_root_auth();
+    token.transfer(&alice, &bob, 100);
+    let after = token.snapshot_accounts([&alice, &bob]);
+
+    // Membership follows minting, not transfers.
+    assert!(token.is_tracked_holder(&alice));
+    assert!(!token.is_tracked_holder(&bob));
+    assert_eq!(token.tracked_holders(), vec![alice.clone()]);
+
+    // Live balances reflect the transfer.
+    token.assert_balance(&alice, 0);
+    token.assert_balance(&bob, 100);
+
+    // The explicit snapshot covers both accounts and shows their deltas.
+    let diff = before.diff(&after);
+    assert_eq!(diff.balance_delta_of(&alice), Some(-100));
+    assert_eq!(diff.balance_delta_of(&bob), Some(100));
+    assert_eq!(diff.supply_delta(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// #718: batch mint errors name the failing allocation index.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn raw_batch_mint_with_negative_amount_in_a_later_repeated_row_names_its_index_and_mints_nothing() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let bob = env.address();
+
+    // Alice appears twice; the negative amount is in row 2.
+    let result = token.try_mint_many_raw([(&alice, 10), (&bob, 20), (&alice, -5)]);
+    let Err(err) = result else {
+        panic!("a negative amount in any row must be rejected");
+    };
+
+    assert!(err.is_misuse(), "category must stay Misuse, got {err}");
+    assert!(err.to_string().contains("allocation 2"), "message was: {err}");
+    // Validation runs before any mint, so nothing moved.
+    assert_eq!(token.total_tracked(), 0);
+    assert_eq!(token.balance(&alice), 0);
+    assert_eq!(token.balance(&bob), 0);
+}
+
+#[test]
+fn whole_unit_batch_mint_conversion_overflow_names_its_index_and_stays_misuse() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let bob = env.address();
+
+    let result = token.try_mint_many([(&alice, 1), (&bob, i128::MAX)]);
+    let Err(err) = result else {
+        panic!("a whole-unit amount that overflows base units must be rejected");
+    };
+
+    assert!(err.is_misuse(), "category must stay Misuse, got {err}");
+    assert!(err.to_string().contains("allocation 1"), "message was: {err}");
+    assert!(err.to_string().contains("overflows i128"), "message was: {err}");
+}
+
+#[test]
+fn raw_batch_mint_supply_overflow_on_a_later_row_keeps_misuse_and_names_the_row() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let bob = env.address();
+
+    let result = token.try_mint_many_raw([(&alice, i128::MAX), (&bob, 1)]);
+    let Err(err) = result else {
+        panic!("minting past i128::MAX of tracked supply must be rejected");
+    };
+
+    assert!(err.is_misuse(), "category must stay Misuse, got {err}");
+    assert!(err.to_string().contains("allocation 1"), "message was: {err}");
+}
+
+// ---------------------------------------------------------------------------
+// #719: delegated transfers draw on the allowance.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn transfer_from_moves_balances_and_leaves_the_remaining_allowance_after_a_partial_spend() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let owner = env.address();
+    let spender = env.address();
+    let recipient = env.address();
+
+    token.mint_raw(&owner, 100);
+    env.env().mock_all_auths_allowing_non_root_auth();
+    token.approve(&owner, &spender, 60, 1_000);
+
+    let before = token.snapshot_accounts([&owner, &recipient]);
+    token.transfer_from(&spender, &owner, &recipient, 25);
+    let after = token.snapshot_accounts([&owner, &recipient]);
+
+    let diff = before.diff(&after);
+    assert_eq!(diff.balance_delta_of(&owner), Some(-25));
+    assert_eq!(diff.balance_delta_of(&recipient), Some(25));
+    assert_eq!(token.allowance(&owner, &spender), 35);
+    assert_eq!(diff.supply_delta(), 0);
+}
+
+#[test]
+fn transfer_from_over_the_allowance_leaves_balances_and_allowance_unchanged() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let owner = env.address();
+    let spender = env.address();
+    let recipient = env.address();
+
+    token.mint_raw(&owner, 100);
+    env.env().mock_all_auths_allowing_non_root_auth();
+    token.approve(&owner, &spender, 60, 1_000);
+
+    let owner_before = token.balance(&owner);
+    let recipient_before = token.balance(&recipient);
+    let allowance_before = token.allowance(&owner, &spender);
+
+    // One unit more than the allowance.
+    assert!(token.try_transfer_from(&spender, &owner, &recipient, 61).is_err());
+
+    assert_eq!(token.balance(&owner), owner_before);
+    assert_eq!(token.balance(&recipient), recipient_before);
+    assert_eq!(token.allowance(&owner, &spender), allowance_before);
+}
+
+// ---------------------------------------------------------------------------
+// #720: delegated burns against an approved allowance.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn burn_from_reduces_balance_and_allowance_and_keeps_cumulative_mint_tracking() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let owner = env.address();
+    let spender = env.address();
+
+    token.mint_raw(&owner, 100);
+    env.env().mock_all_auths_allowing_non_root_auth();
+    token.approve(&owner, &spender, 60, 1_000);
+
+    token.burn_from(&spender, &owner, 30);
+
+    token.assert_balance(&owner, 70);
+    token.assert_allowance(&owner, &spender, 30);
+    // Burns do not change what was minted.
+    assert_eq!(token.total_tracked(), 100);
+}
+
+#[test]
+fn burn_from_beyond_the_allowance_is_rejected_and_changes_nothing() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let owner = env.address();
+    let spender = env.address();
+
+    token.mint_raw(&owner, 100);
+    env.env().mock_all_auths_allowing_non_root_auth();
+    token.approve(&owner, &spender, 60, 1_000);
+
+    assert!(token.try_burn_from(&spender, &owner, 61).is_err());
+
+    token.assert_balance(&owner, 100);
+    token.assert_allowance(&owner, &spender, 60);
+    assert_eq!(token.total_tracked(), 100);
+}
+
+#[test]
+fn burn_from_without_spender_authorization_is_rejected_by_the_host() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let owner = env.address();
+    let spender = env.address();
+    token.mint_raw(&owner, 100);
+
+    // No authorization is mocked for the spender, so the host must reject it.
+    env.assert_requires_auth(|| {
+        token.burn_from(&spender, &owner, 10);
+    });
+
+    // Nonzero starting total, so the preflight compares against a real base.
+    token.mint_raw(&alice, 1);
+    let total_before = token.total_tracked();
+    let holders_before = token.tracked_holders();
+
+    // Each amount fits alone; the cumulative sum with the existing total does not.
+    let result = token.try_mint_many_raw([(&bob, i128::MAX), (&alice, 1)]);
+
+    assert!(result.is_err());
+    assert_eq!(token.total_tracked(), total_before);
+    assert_eq!(token.tracked_holders(), holders_before);
+    assert_eq!(token.balance(&bob), 0);
+    assert_eq!(token.balance(&alice), 1);
+}
+
+#[test]
+fn diff_of_overlapping_account_sets_pins_missing_observations() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let a = env.address();
+    let b = env.address();
+    let c = env.address();
+
+    token.mint_raw(&b, 5);
+    let before = token.snapshot_accounts([&a, &b]);
+    token.mint_raw(&b, 3);
+    token.mint_raw(&c, 9);
+    let after = token.snapshot_accounts([&b, &c]);
+
+    let diff = before.diff(&after);
+    // Observed only before: no delta, not a delta of zero.
+    assert_eq!(diff.balance_delta_of(&a), None);
+    // Observed in both: the real change.
+    assert_eq!(diff.balance_delta_of(&b), Some(3));
+    // Observed only after: no delta, not a delta of zero.
+    assert_eq!(diff.balance_delta_of(&c), None);
+}
+
+#[test]
+fn diff_records_an_unchanged_account_as_zero_not_missing() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let a = env.address();
+    token.mint_raw(&a, 4);
+
+    let before = token.snapshot_accounts([&a]);
+    let after = token.snapshot_accounts([&a]);
+
+    assert_eq!(before.diff(&after).balance_delta_of(&a), Some(0));
+}
+
+#[test]
+fn conflicting_balance_expectations_fail_before_the_closure_runs() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let runs = Cell::new(0);
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        token.assert_balances_delta([(&alice, 100), (&alice, 200)], || {
+            runs.set(runs.get() + 1);
+        });
+    }));
+
+    assert!(result.is_err());
+    assert_eq!(runs.get(), 0);
+}
+
+#[test]
+fn conflicting_whole_unit_expectations_fail_before_the_closure_runs() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let runs = Cell::new(0);
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        token.assert_balances_delta_whole([(&alice, 1), (&alice, 2)], || {
+            runs.set(runs.get() + 1);
+        });
+    }));
+
+    assert!(result.is_err());
+    assert_eq!(runs.get(), 0);
+}
+
+#[test]
+fn identical_duplicate_balance_expectations_are_accepted() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+
+    token.assert_balances_delta([(&alice, 100), (&alice, 100)], || {
+        token.mint_raw(&alice, 100);
+    });
+
+    assert_eq!(token.balance(&alice), 100);
+}
+
+#[test]
+fn revoking_one_allowance_leaves_the_other_intact() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let owner = env.address();
+    let first = env.address();
+    let second = env.address();
+
+    token.mint_raw(&owner, 500);
+    token.approve(&owner, &first, 50, 1_000);
+    token.approve(&owner, &second, 70, 1_000);
+    let owner_balance = token.balance(&owner);
+
+    token.approve(&owner, &first, 0, 1_000);
+    assert_eq!(token.allowance(&owner, &first), 0);
+    assert_eq!(token.allowance(&owner, &second), 70);
+    assert_eq!(token.balance(&owner), owner_balance);
+    assert_eq!(token.balance(&first), 0);
+    assert_eq!(token.balance(&second), 0);
+
+    // Repeating the revocation must not touch the remaining approval.
+    token.approve(&owner, &first, 0, 1_000);
+    assert_eq!(token.allowance(&owner, &first), 0);
+    assert_eq!(token.allowance(&owner, &second), 70);
+    assert_eq!(token.balance(&owner), owner_balance);
+
+ fix/issues-708-709-710-712
+// ── #712: primary whole-balance accessors return misuse errors, never panic ──
+
+#[test]
+fn supply_snapshot_whole_balance_is_misuse_error() {
+    let env = TestEnv::new();
+    let token = env.token();
+    token.mint(&env.address(), 5);
+    let snap = token.snapshot_supply();
+    assert!(matches!(
+        snap.balance_whole(),
+        Err(soroban_testkit::core::TestkitError::Misuse(_))
+    ));
+}
+
+#[test]
+fn supply_diff_whole_balance_is_misuse_error() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let before = token.snapshot_supply();
+    token.mint(&alice, 3);
+    let diff = before.diff(&token.snapshot_supply());
+    assert!(matches!(
+        diff.balance_delta_whole(),
+        Err(soroban_testkit::core::TestkitError::Misuse(_))
+    ));
+}
+
+#[test]
+fn single_account_whole_balance_still_truncates() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    token.mint(&alice, 10);
+    let snap = token.snapshot(&alice);
+    assert_eq!(snap.balance_whole().unwrap(), 10);
+
+// ── #715: the allowance is live through live_until_ledger and zero after it ──
+
+#[test]
+fn allowance_is_live_at_live_until_ledger_and_zero_one_ledger_later() {
+    use soroban_sdk::testutils::Ledger as _;
+
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let bob = env.address();
+    let carol = env.address();
+    token.mint_raw(&alice, 200);
+    env.env().mock_all_auths_allowing_non_root_auth();
+
+    let start = env.env().ledger().sequence();
+    let live_until = start + 10;
+    token.approve(&alice, &bob, 100, live_until);
+    // A separate spender with a later expiration must keep its allowance across the boundary.
+    token.approve(&alice, &carol, 50, live_until + 100);
+
+    // Up to and including live_until_ledger the allowance is the approved amount.
+    env.advance_ledgers(live_until - start);
+    assert_eq!(env.env().ledger().sequence(), live_until);
+    assert_eq!(token.allowance(&alice, &bob), 100, "final live reading at live_until_ledger");
+
+    // The first ledger after the expiration reads zero.
+    env.advance_ledgers(1);
+    assert_eq!(token.allowance(&alice, &bob), 0, "first zero reading after live_until_ledger");
+
+    // The later-expiring spender is unaffected.
+    assert_eq!(token.allowance(&alice, &carol), 50);
+ main
+ main
+ main
 }

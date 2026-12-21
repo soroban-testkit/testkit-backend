@@ -26,9 +26,13 @@
 //! | [`AdminUserActors`] | admin + user + outsider | two-tier access control |
 //! | [`RbacActors`] | admin + operator + viewer + outsider | three-tier RBAC |
 //! | [`PeerActors`] | N equal peers + outsider | multi-party / multisig |
+//! | [`HandoverActors`] | owner + candidate + observer | ownership handover |
 
 mod fixtures;
 mod matrix;
 
-pub use fixtures::{unauthorized_callers, AdminUserActors, OwnerActors, PeerActors, RbacActors};
-pub use matrix::{AuthMatrix, CellOutcome, CellResult, MatrixReport};
+pub use fixtures::{
+    try_unauthorized_callers, unauthorized_callers, AdminUserActors, HandoverActors, OwnerActors,
+    PeerActors, QuorumSubsets, RbacActors,
+};
+pub use matrix::{AuthMatrix, CellOutcome, CellResult, MatrixReport, PlannedCell, PolicyPreview};

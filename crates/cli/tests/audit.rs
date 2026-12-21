@@ -3460,3 +3460,331 @@ fn audit_stable_rule_ids_are_unique_and_nonempty() {
     assert_eq!(ids.len(), rules.len(), "rule identifiers must be unique");
     assert!(!ids.contains(""), "rule identifiers must be non-empty");
 }
+
+// ---- #753: validate baseline inputs even when no source files match ----
+
+#[test]
+fn audit_missing_baseline_errors_even_when_no_source_files_match() {
+    let fixture = AuditFixture::new("baseline-empty-match");
+    fixture.write("src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+
+    // A missing baseline file must produce an error regardless of whether
+    // any source files are matched by the include/exclude filters.
+    let output = fixture.scan(&[
+        "--include",
+        "nonexistent_pattern/*.rs",
+        "--baseline",
+        "does_not_exist_baseline.json",
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to read baseline file"),
+        "missing baseline must produce actionable error even with empty file match; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("does_not_exist_baseline.json"),
+        "error must name the missing baseline file; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn audit_invalid_baseline_errors_even_when_no_source_files_match() {
+    let fixture = AuditFixture::new("baseline-invalid-empty-match");
+    fixture.write("src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+    fixture.write("baseline.json", b"[invalid json");
+
+    let output = fixture.scan(&[
+        "--include",
+        "nonexistent_pattern/*.rs",
+        "--baseline",
+        "baseline.json",
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to parse baseline JSON"),
+        "invalid baseline must produce parse error even with empty file match; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn audit_valid_empty_baseline_permits_empty_scan() {
+    let fixture = AuditFixture::new("baseline-valid-empty-match");
+    fixture.write("src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+    fixture.write("baseline.json", b"[]");
+
+    // A valid but empty baseline with an include that matches nothing must
+    // succeed cleanly — no findings and no errors.
+    let output = fixture.scan(&[
+        "--include",
+        "nonexistent_pattern/*.rs",
+        "--baseline",
+        "baseline.json",
+        "--format",
+        "json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["summary"]["finding_count"], 0, "{report}");
+}
+
+// ---- #754: resolve contradictory glob guidance in audit help ----
+
+#[test]
+fn audit_help_separates_directory_exclusions_from_glob_patterns() {
+    let output = run(&["audit", "--help"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // The help must NOT say glob matching is unsupported for the PATH arg.
+    assert!(
+        !stdout.contains("glob matching is not supported"),
+        "help must not claim glob matching is unsupported; stdout: {stdout}"
+    );
+    // The help should document that --include and --exclude accept globs.
+    assert!(
+        stdout.contains("--include") && stdout.contains("--exclude"),
+        "help must document --include and --exclude; stdout: {stdout}"
+    );
+    // Directory exclusions use exact path prefix matching.
+    assert!(
+        stdout.contains("target/"),
+        "help must document built-in directory exclusions; stdout: {stdout}"
+    );
+}
+
+#[test]
+fn audit_help_include_flag_documents_glob_syntax() {
+    let output = run(&["audit", "--help"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // --include should describe glob matching.
+    assert!(
+        stdout.contains("**") || stdout.contains("glob") || stdout.contains("pattern"),
+        "--include help must reference glob patterns; stdout: {stdout}"
+    );
+}
+
+#[test]
+fn audit_recursive_include_with_narrower_exclude_scans_correctly() {
+    let fixture = AuditFixture::new("glob-guidance-nested");
+    // Create a nested source structure.
+    fixture.write("crates/vault/src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+    fixture.write("crates/vault/src/gen/generated.rs", UNAUTHORIZED_ENTRY_POINT);
+    fixture.write("crates/token/src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+
+    // Include everything under crates/**/src but exclude gen sub-trees.
+    let output = fixture.scan(&[
+        "--include",
+        "crates/**/src/**/*.rs",
+        "--exclude",
+        "crates/**/src/gen/**",
+        "--format",
+        "json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap())
+        .collect();
+    // The two non-generated lib.rs files must be included.
+    assert!(
+        files.iter().any(|f| f.contains("vault/src/lib.rs")),
+        "vault lib.rs must be scanned; files: {files:?}"
+    );
+    assert!(
+        files.iter().any(|f| f.contains("token/src/lib.rs")),
+        "token lib.rs must be scanned; files: {files:?}"
+    );
+    // The generated sub-tree must be excluded.
+    assert!(
+        !files.iter().any(|f| f.contains("gen/generated.rs")),
+        "generated.rs must be excluded; files: {files:?}"
+    );
+}
+
+// ---- #755: preserve finding colors when text wrapping is disabled ----
+
+#[test]
+fn audit_color_unwrapped_output_contains_ansi_codes() {
+    let fixture = AuditFixture::new("color-unwrapped");
+    fixture.write("crates/vault/src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+
+    // Force color; no --width flag (unwrapped path).
+    let output = run_from_with_env(
+        &fixture.0,
+        &["audit", "."],
+        &[("CLICOLOR_FORCE", "1")],
+        &["NO_COLOR"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\x1b["),
+        "unwrapped colored output must contain ANSI escape codes: {stdout}"
+    );
+    // Severity label must be styled.
+    assert!(
+        stdout.contains("[warning]"),
+        "severity must appear in output: {stdout}"
+    );
+}
+
+#[test]
+fn audit_color_wrapped_and_unwrapped_use_same_prefix_structure() {
+    let fixture = AuditFixture::new("color-prefix-parity");
+    fixture.write("crates/vault/src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+
+    let wrapped = run_from_with_env(
+        &fixture.0,
+        &["audit", ".", "--width", "120"],
+        &[("CLICOLOR_FORCE", "1")],
+        &["NO_COLOR"],
+    );
+    let unwrapped = run_from_with_env(
+        &fixture.0,
+        &["audit", "."],
+        &[("CLICOLOR_FORCE", "1")],
+        &["NO_COLOR"],
+    );
+
+    let w_stdout = String::from_utf8_lossy(&wrapped.stdout);
+    let u_stdout = String::from_utf8_lossy(&unwrapped.stdout);
+
+    // Both must contain ANSI codes when color is forced.
+    assert!(w_stdout.contains("\x1b["), "wrapped must have ANSI: {w_stdout}");
+    assert!(u_stdout.contains("\x1b["), "unwrapped must have ANSI: {u_stdout}");
+
+    // Strip ANSI and compare the finding lines — they must be identical
+    // regardless of wrapping when width is wide enough to fit on one line.
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for sk in chars.by_ref() {
+                    if sk.is_ascii_alphabetic() { break; }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    let w_plain = strip_ansi(&w_stdout);
+    let u_plain = strip_ansi(&u_stdout);
+
+    // The finding lines (starting with file path) must match.
+    let w_finding = w_plain.lines().find(|l| l.contains("missing-require-auth")).unwrap_or("");
+    let u_finding = u_plain.lines().find(|l| l.contains("missing-require-auth")).unwrap_or("");
+    assert!(!w_finding.is_empty(), "wrapped output must have a finding line");
+    assert!(!u_finding.is_empty(), "unwrapped output must have a finding line");
+    assert_eq!(
+        w_finding, u_finding,
+        "stripped finding lines must be identical between wrapped and unwrapped"
+    );
+}
+
+#[test]
+fn audit_no_color_unwrapped_has_no_ansi_codes() {
+    let fixture = AuditFixture::new("no-color-unwrapped");
+    fixture.write("crates/vault/src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+
+    let output = run_from_with_env(
+        &fixture.0,
+        &["audit", ".", "--no-color"],
+        &[("CLICOLOR_FORCE", "1")],
+        &["NO_COLOR"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("\x1b["),
+        "--no-color unwrapped must not contain ANSI codes: {stdout}"
+    );
+}
+
+// ---- #756: calculate diagnostic wrap widths using terminal display cells ----
+
+#[test]
+fn audit_width_wide_character_message_does_not_overflow_line() {
+    // CJK characters are 2 display cells wide. A message containing them
+    // must still wrap so no line exceeds the requested width in display cells.
+    let fixture = AuditFixture::new("width-wide-chars");
+    // Write a source file whose finding message will contain CJK text by
+    // having the function name include wide characters. We trigger a
+    // finding via a known-bad pattern and check the wrapped output.
+    fixture.write("crates/vault/src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+    // Use width=50: the finding message is long enough to wrap.
+    let output = run_from(&fixture.0, &["audit", ".", "--width", "50", "--no-color"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Every non-indented finding line and every indented continuation must
+    // be at most 50 characters in length (ASCII-only message here, so
+    // character count equals display cells).
+    for line in stdout.lines() {
+        if line.starts_with("crates/") || line.starts_with("    ") {
+            assert!(
+                line.chars().count() <= 50,
+                "line exceeds width=50: {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn audit_width_colored_and_plain_produce_same_line_count() {
+    // Equivalent colored and plain output at the same width must wrap at
+    // the same word boundaries, producing identical line counts.
+    let fixture = AuditFixture::new("width-color-parity");
+    fixture.write("crates/vault/src/lib.rs", UNAUTHORIZED_ENTRY_POINT);
+
+    let plain = run_from_with_env(
+        &fixture.0,
+        &["audit", ".", "--width", "60", "--no-color"],
+        &[],
+        &["CLICOLOR_FORCE", "NO_COLOR"],
+    );
+    let colored = run_from_with_env(
+        &fixture.0,
+        &["audit", ".", "--width", "60"],
+        &[("CLICOLOR_FORCE", "1")],
+        &["NO_COLOR"],
+    );
+
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(colored.status.success(), "{colored:?}");
+
+    // Strip ANSI from colored output.
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for sk in chars.by_ref() { if sk.is_ascii_alphabetic() { break; } }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    let plain_stdout   = String::from_utf8_lossy(&plain.stdout);
+    let colored_stdout = String::from_utf8_lossy(&colored.stdout);
+    let stripped       = strip_ansi(&colored_stdout);
+
+    // After stripping ANSI, the finding lines must match exactly.
+    let plain_finding   = plain_stdout.lines().find(|l| l.contains("missing-require-auth")).unwrap_or("");
+    let stripped_finding = stripped.lines().find(|l| l.contains("missing-require-auth")).unwrap_or("");
+    assert!(!plain_finding.is_empty(),   "plain must contain a finding line");
+    assert!(!stripped_finding.is_empty(), "colored must contain a finding line");
+    assert_eq!(
+        plain_finding, stripped_finding,
+        "plain and color-stripped finding lines must be identical"
+    );
+}

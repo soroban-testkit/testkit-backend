@@ -490,6 +490,154 @@ fn all_fixtures_are_reproducible_from_the_same_seed() {
     assert_eq!(peer_a.outsider, peer_b.outsider);
 }
 
+// ── Issue #667: HandoverActors ───────────────────────────────────────────────
+
+use soroban_testkit::auth::HandoverActors;
+use std::cell::RefCell;
+
+fn auth_error() -> soroban_sdk::Error {
+    soroban_sdk::Error::from((
+        soroban_sdk::xdr::ScErrorType::Auth,
+        soroban_sdk::xdr::ScErrorCode::InvalidAction,
+    ))
+}
+
+/// Two-step ownership handover: the owner nominates, the nominee accepts.
+struct Ownable {
+    owner: RefCell<Address>,
+    pending: RefCell<Option<Address>>,
+}
+
+impl Ownable {
+    fn new(owner: &Address) -> Self {
+        Self {
+            owner: RefCell::new(owner.clone()),
+            pending: RefCell::new(None),
+        }
+    }
+
+    fn owner_only(&self, caller: &Address) -> Result<(), soroban_sdk::Error> {
+        if *caller == *self.owner.borrow() {
+            Ok(())
+        } else {
+            Err(auth_error())
+        }
+    }
+
+    fn nominate(&self, caller: &Address, candidate: &Address) -> Result<(), soroban_sdk::Error> {
+        self.owner_only(caller)?;
+        *self.pending.borrow_mut() = Some(candidate.clone());
+        Ok(())
+    }
+
+    fn accept(&self, caller: &Address) -> Result<(), soroban_sdk::Error> {
+        if self.pending.borrow().as_ref() != Some(caller) {
+            return Err(auth_error());
+        }
+        *self.owner.borrow_mut() = self.pending.borrow_mut().take().unwrap();
+        Ok(())
+    }
+}
+
+fn assert_owner_only(env: &TestEnv, fx: &HandoverActors, contract: &Ownable, allowed: &[Address]) {
+    AuthMatrix::new(env)
+        .entry_point("open", fx.all().as_slice(), |_| Ok(()))
+        .entry_point("owner_only", allowed, |caller| contract.owner_only(caller))
+        .assert_enforced();
+}
+
+fn run_handover(seed: u64) -> (HandoverActors, Address) {
+    let env = TestEnv::with_seed(seed);
+    let fx = HandoverActors::new(&env);
+    let contract = Ownable::new(&fx.owner);
+
+    assert_owner_only(&env, &fx, &contract, fx.before());
+
+    assert!(contract.nominate(&fx.observer, &fx.observer).is_err());
+    contract.nominate(&fx.owner, &fx.candidate).unwrap();
+    assert!(contract.accept(&fx.observer).is_err());
+    contract.accept(&fx.candidate).unwrap();
+
+    assert_owner_only(&env, &fx, &contract, fx.after());
+    let final_owner = contract.owner.borrow().clone();
+    (fx, final_owner)
+}
+
+#[test]
+fn handover_actors_are_distinct_and_observer_is_never_allowed() {
+    let env = TestEnv::new();
+    let fx = HandoverActors::new(&env);
+    assert_ne!(fx.owner, fx.candidate);
+    assert_ne!(fx.owner, fx.observer);
+    assert_ne!(fx.candidate, fx.observer);
+
+    assert_eq!(fx.before(), std::slice::from_ref(&fx.owner));
+    assert_eq!(fx.after(), std::slice::from_ref(&fx.candidate));
+    assert!(!fx.before().contains(&fx.observer));
+    assert!(!fx.after().contains(&fx.observer));
+    assert_eq!(
+        fx.all(),
+        vec![fx.owner.clone(), fx.candidate.clone(), fx.observer.clone()]
+    );
+}
+
+#[test]
+fn handover_actors_drive_a_role_transition_that_replays_with_a_fixed_seed() {
+    let (first, first_owner) = run_handover(667);
+    assert_eq!(first_owner, first.candidate);
+
+    let (replay, replay_owner) = run_handover(667);
+    assert_eq!(replay.all(), first.all());
+    assert_eq!(replay_owner, first_owner);
+}
+
+// ── Issue #666: bounded unauthorized caller generation ───────────────────────
+
+use soroban_testkit::auth::{try_unauthorized_callers, unauthorized_callers};
+
+#[test]
+fn unauthorized_callers_rejects_impossible_counts_without_moving_the_generator() {
+    let env = TestEnv::with_seed(666);
+    let allowed = env.addresses(2);
+    let position = env.generator_position();
+
+    let err = try_unauthorized_callers(&env, &allowed, usize::MAX).unwrap_err();
+    assert!(err.is_misuse());
+    assert!(err.to_string().contains("unauthorized_callers"));
+    assert_eq!(env.generator_position(), position);
+
+    // Near the end of the stream, a request that might run out fails up front.
+    env.try_reset_generator_to(u64::MAX - 2).unwrap();
+    let err = try_unauthorized_callers(&env, &allowed, 2).unwrap_err();
+    assert!(err.is_misuse());
+    assert_eq!(env.generator_position(), u64::MAX - 2);
+}
+
+#[test]
+#[should_panic(expected = "unauthorized_callers")]
+fn unauthorized_callers_panics_with_fixture_context_on_misuse() {
+    let env = TestEnv::new();
+    let _ = unauthorized_callers(&env, &[], usize::MAX);
+}
+
+#[test]
+fn unauthorized_callers_handles_zero_and_ordinary_requests() {
+    let env = TestEnv::with_seed(666);
+    let allowed = env.addresses(3);
+
+    assert!(unauthorized_callers(&env, &allowed, 0).is_empty());
+    assert!(try_unauthorized_callers(&env, &allowed, 0)
+        .unwrap()
+        .is_empty());
+
+    let callers = unauthorized_callers(&env, &allowed, 5);
+    assert_eq!(callers.len(), 5);
+    for (i, caller) in callers.iter().enumerate() {
+        assert!(!allowed.contains(caller));
+        assert!(!callers[i + 1..].contains(caller));
+    }
+}
+
 #[test]
 fn fixtures_from_the_same_env_generate_non_overlapping_addresses() {
     let env = TestEnv::new();
@@ -503,4 +651,165 @@ fn fixtures_from_the_same_env_generate_non_overlapping_addresses() {
             assert_ne!(combined[i], combined[j], "address collision at {i} vs {j}");
         }
     }
+}
+
+// ── Issue #668: Quorum signer subsets ────────────────────────────────────────
+
+#[test]
+fn peer_actors_quorum_subsets_covers_three_peers_quorum_two_without_duplicates() {
+    let env = TestEnv::with_seed(668);
+    let fx = PeerActors::new(&env, 3);
+    let p = fx.peers();
+
+    let subsets = fx.quorum_subsets(2).expect("quorum 2 of 3 should succeed");
+    assert_eq!(subsets.quorum(), 2);
+
+    // Immediately below (size 1): all 3 singletons in deterministic order.
+    assert_eq!(
+        subsets.below(),
+        &[vec![p[0].clone()], vec![p[1].clone()], vec![p[2].clone()]]
+    );
+    // At quorum (size 2): all 3 distinct pairs, no duplicates.
+    assert_eq!(
+        subsets.at(),
+        &[
+            vec![p[0].clone(), p[1].clone()],
+            vec![p[0].clone(), p[2].clone()],
+            vec![p[1].clone(), p[2].clone()],
+        ]
+    );
+    // Immediately above (size 3): all 3 peers.
+    assert_eq!(
+        subsets.above(),
+        &[vec![p[0].clone(), p[1].clone(), p[2].clone()]]
+    );
+}
+
+#[test]
+fn peer_actors_quorum_subsets_handles_endpoints_and_rejects_above_peer_count() {
+    let env = TestEnv::with_seed(6680);
+    let fx = PeerActors::new(&env, 3);
+    let p = fx.peers();
+
+    // Endpoint quorum = 0
+    let q0 = fx.quorum_subsets(0).expect("quorum 0 should succeed");
+    assert!(q0.below().is_empty());
+    assert_eq!(q0.at(), &[Vec::new()]);
+    assert_eq!(q0.above().len(), 3);
+
+    // Endpoint quorum = 1
+    let q1 = fx.quorum_subsets(1).expect("quorum 1 should succeed");
+    assert_eq!(q1.below(), &[Vec::new()]);
+    assert_eq!(q1.at().len(), 3);
+    assert_eq!(q1.above().len(), 3);
+
+    // Endpoint quorum = peer count (3)
+    let q3 = fx.quorum_subsets(3).expect("quorum 3 of 3 should succeed");
+    assert_eq!(q3.below().len(), 3);
+    assert_eq!(q3.at(), &[vec![p[0].clone(), p[1].clone(), p[2].clone()]]);
+    assert!(q3.above().is_empty());
+
+    // Threshold greater than peer count is rejected with Misuse
+    let err = fx.quorum_subsets(4).unwrap_err();
+    assert!(err.is_misuse());
+}
+
+// ── Issue #665: Authorization policy preview ─────────────────────────────────
+
+#[test]
+fn auth_matrix_preview_matches_evaluated_cell_order_without_invoking_callbacks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let env = TestEnv::with_seed(665);
+    let admin = env.address();
+    let operator = env.address();
+    let viewer = env.address();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_a = Arc::clone(&calls);
+    let calls_b = Arc::clone(&calls);
+
+    let matrix = AuthMatrix::new(&env)
+        .role(&admin, "admin")
+        .role(&operator, "operator")
+        .role(&viewer, "viewer")
+        .entry_point(
+            "configure",
+            &[admin.clone(), operator.clone()],
+            move |_caller| {
+                calls_a.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .entry_point(
+            "operate",
+            &[operator.clone(), viewer.clone()],
+            move |_caller| {
+                calls_b.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+    let preview = matrix.preview();
+    // Callbacks must never be invoked during preview.
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2 entries x 3 known actors = 6 cells (4 permitted, 2 denied).
+    assert_eq!(preview.len(), 6);
+    assert!(!preview.is_empty());
+    assert_eq!(preview.permitted_count(), 4);
+    assert_eq!(preview.denied_count(), 2);
+    assert_eq!(
+        preview.known_actors(),
+        &[admin.clone(), operator.clone(), viewer.clone()]
+    );
+
+    let expected_order = vec![
+        ("configure", admin.clone(), "admin", true),
+        ("configure", operator.clone(), "operator", true),
+        ("configure", viewer.clone(), "viewer", false),
+        ("operate", admin.clone(), "admin", false),
+        ("operate", operator.clone(), "operator", true),
+        ("operate", viewer.clone(), "viewer", true),
+    ];
+    let actual_order: Vec<_> = preview
+        .cells()
+        .iter()
+        .map(|c| {
+            (
+                c.entry_point.as_str(),
+                c.actor.clone(),
+                c.role.as_str(),
+                c.allowed,
+            )
+        })
+        .collect();
+    assert_eq!(actual_order, expected_order);
+
+    // Confirm exact order match with report() evaluation.
+    let report = matrix.report();
+    let report_order: Vec<_> = report
+        .cells()
+        .iter()
+        .map(|c| (c.entry_point.as_str(), c.caller.clone(), c.expected_allowed))
+        .collect();
+    let preview_order: Vec<_> = preview
+        .cells()
+        .iter()
+        .map(|c| (c.entry_point.as_str(), c.actor.clone(), c.allowed))
+        .collect();
+    assert_eq!(preview_order, report_order);
+}
+
+#[test]
+fn auth_matrix_preview_handles_empty_matrix_cleanly() {
+    let env = TestEnv::new();
+    let preview = AuthMatrix::new(&env).preview();
+    assert!(preview.is_empty());
+    assert_eq!(preview.len(), 0);
+    assert_eq!(preview.permitted_count(), 0);
+    assert_eq!(preview.denied_count(), 0);
+    assert!(preview.cells().is_empty());
+    assert!(preview.known_actors().is_empty());
 }

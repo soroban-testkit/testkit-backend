@@ -131,7 +131,7 @@ impl Escrow {
 
     /// Refund the locked tokens to the buyer, aborting the trade.
     ///
-    /// Only the buyer may call this.
+    /// Only the buyer may call this.  Emits a `("refund", amount)` event.
     pub fn refund(env: Env) -> Result<(), EscrowError> {
         let (buyer, _, token, amount) = Self::load_state(&env)?;
         buyer.require_auth();
@@ -142,6 +142,8 @@ impl Escrow {
             &buyer,
             &amount,
         );
+        #[allow(deprecated)]
+        env.events().publish((symbol_short!("refund"),), amount);
 
         Ok(())
     }
@@ -162,8 +164,16 @@ impl Escrow {
         Ok(())
     }
 
-    /// Return the current locked amount, or `0` if not yet initialized.
+    /// Return the current locked amount, or `0` if not yet initialized or settled.
     pub fn amount(env: Env) -> i128 {
+        let settled: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::Settled)
+            .unwrap_or(false);
+        if settled {
+            return 0;
+        }
         env.storage().instance().get(&DataKey::Amount).unwrap_or(0)
     }
 
@@ -335,6 +345,37 @@ mod tests {
         assert_eq!(sac.balance(&f.seller), 0);
     }
 
+    /// A successful refund emits exactly one `refund` event carrying the
+    /// deposited amount, and a rejected repeat refund emits none.
+    #[test]
+    fn refund_emits_exactly_one_event_with_deposit_amount() {
+        let f = Fixture::new();
+        f.do_deposit();
+
+        let (_, events) = f.env.events_during(|| {
+            f.env.env().mock_all_auths();
+            f.client().refund(); // panics on error
+        });
+
+        let refund_events = events.from(&f.escrow_id).with_topic(symbol_short!("refund"));
+        assert_eq!(refund_events.len(), 1);
+        let amount: i128 = refund_events.decode_one();
+        assert_eq!(amount, f.amount);
+
+        // A second, rejected refund attempt must not emit another event.
+        let (_, repeat_events) = f.env.events_during(|| {
+            f.env.env().mock_all_auths();
+            let _ = f.client().try_refund();
+        });
+        assert_eq!(
+            repeat_events
+                .from(&f.escrow_id)
+                .with_topic(symbol_short!("refund"))
+                .len(),
+            0
+        );
+    }
+
     // ── Conservation ─────────────────────────────────────────────────────────
 
     #[test]
@@ -404,6 +445,88 @@ mod tests {
             .client()
             .try_deposit(&f.token_addr, &f.buyer, &f.seller, &0);
         assert!(result.is_err() || matches!(result, Ok(Err(_))));
+    }
+
+    /// `release` and `refund` on a fresh, never-deposited-into contract must
+    /// fail with exactly `NotInitialized`, change no balances, leave the
+    /// contract unsettled, and not prevent a later valid deposit/settlement.
+    #[test]
+    fn release_and_refund_before_initialization_return_not_initialized() {
+        let f = Fixture::new();
+        f.env.env().mock_all_auths();
+
+        let release_result = f.client().try_release();
+        assert_eq!(release_result, Err(Ok(EscrowError::NotInitialized)));
+
+        let refund_result = f.client().try_refund();
+        assert_eq!(refund_result, Err(Ok(EscrowError::NotInitialized)));
+
+        // Neither attempt moved funds or marked the escrow settled.
+        let sac = soroban_sdk::token::TokenClient::new(f.env.env(), &f.token_addr);
+        assert_eq!(sac.balance(&f.buyer), f.amount);
+        assert_eq!(sac.balance(&f.escrow_id), 0);
+        assert!(!f.client().is_settled());
+
+        // The fixture is still usable: a valid deposit and settlement succeed.
+        f.do_deposit();
+        f.client().release();
+        assert_eq!(sac.balance(&f.seller), f.amount);
+        assert!(f.client().is_settled());
+    #[test]
+    fn deposit_with_negative_one_is_rejected() {
+        let f = Fixture::new();
+        f.env.env().mock_all_auths();
+        let result = f
+            .client()
+            .try_deposit(&f.token_addr, &f.buyer, &f.seller, &-1);
+        assert!(result.is_err() || matches!(result, Ok(Err(_))));
+    }
+
+    #[test]
+    fn deposit_with_min_i128_is_rejected() {
+        let f = Fixture::new();
+        f.env.env().mock_all_auths();
+        let result = f
+            .client()
+            .try_deposit(&f.token_addr, &f.buyer, &f.seller, &i128::MIN);
+        assert!(result.is_err() || matches!(result, Ok(Err(_))));
+    }
+
+    #[test]
+    fn rejected_negative_deposit_leaves_no_state() {
+        let f = Fixture::new();
+        f.env.env().mock_all_auths();
+
+        let (_, events) = f.env.events_during(|| {
+            // Try to deposit -1; this should fail
+            let result = f
+                .client()
+                .try_deposit(&f.token_addr, &f.buyer, &f.seller, &-1);
+            assert!(result.is_err() || matches!(result, Ok(Err(_))));
+        });
+
+        // No deposit event should have been emitted
+        assert_eq!(
+            events.from(&f.escrow_id).all(symbol_short!("deposit")).len(),
+            0
+        );
+
+        // Buyer should still have all tokens; escrow should have none
+        let sac = soroban_sdk::token::TokenClient::new(f.env.env(), &f.token_addr);
+        assert_eq!(sac.balance(&f.buyer), 100); // 100 whole units
+        assert_eq!(sac.balance(&f.escrow_id), 0);
+
+        // A valid deposit should now succeed and emit exactly one event
+        f.env.env().mock_all_auths();
+        let (_, events) = f.env.events_during(|| {
+            f.client()
+                .deposit(&f.token_addr, &f.buyer, &f.seller, &f.amount);
+        });
+
+        assert_eq!(
+            events.from(&f.escrow_id).all(symbol_short!("deposit")).len(),
+            1
+        );
     }
 
     // ── AuthMatrix ────────────────────────────────────────────────────────────
@@ -523,6 +646,49 @@ mod tests {
             .assert_enforced();
     }
 
+    // ── Amount after settlement ──────────────────────────────────────────────
+
+    #[test]
+    fn amount_before_deposit_is_zero() {
+        let f = Fixture::new();
+        assert_eq!(f.client().amount(), 0);
+    }
+
+    #[test]
+    fn amount_while_funded_is_correct() {
+        let f = Fixture::new();
+        f.do_deposit();
+        assert_eq!(f.client().amount(), f.amount);
+    }
+
+    #[test]
+    fn amount_after_release_is_zero() {
+        let f = Fixture::new();
+        f.do_deposit();
+        f.env.env().mock_all_auths();
+        f.client().release();
+
+        assert_eq!(f.client().amount(), 0);
+
+        // Verify locked amount matches escrow token balance after settlement
+        let sac = soroban_sdk::token::TokenClient::new(f.env.env(), &f.token_addr);
+        assert_eq!(sac.balance(&f.escrow_id), 0);
+    }
+
+    #[test]
+    fn amount_after_refund_is_zero() {
+        let f = Fixture::new();
+        f.do_deposit();
+        f.env.env().mock_all_auths();
+        f.client().refund();
+
+        assert_eq!(f.client().amount(), 0);
+
+        // Verify locked amount matches escrow token balance after settlement
+        let sac = soroban_sdk::token::TokenClient::new(f.env.env(), &f.token_addr);
+        assert_eq!(sac.balance(&f.escrow_id), 0);
+    }
+
     // ── Ledger time ──────────────────────────────────────────────────────────
 
     #[test]
@@ -539,5 +705,83 @@ mod tests {
 
         env.warp_to(t0 + 10_000);
         assert_eq!(env.now(), t0 + 10_000);
+    }
+
+    // ── Isolation between concurrent escrows ─────────────────────────────────
+
+    /// Two escrows registered in the same `TestEnv`, sharing one token, stay
+    /// fully isolated: settling one (release) must not disturb the other
+    /// (still funded, unsettled) before it is independently refunded.
+    #[test]
+    fn two_concurrent_escrows_stay_isolated_until_each_is_settled() {
+        let env = TestEnv::new();
+        let token = env.token();
+        let buyer_a = env.address();
+        let seller_a = env.address();
+        let buyer_b = env.address();
+        let seller_b = env.address();
+        let token_addr = token.address();
+
+        let amount_a: i128 = 1_000_000_000; // 100 whole units
+        let amount_b: i128 = 2_500_000_000; // 250 whole units
+        token.mint(&buyer_a, 100);
+        token.mint(&buyer_b, 250);
+
+        let escrow_a = env.env().register(Escrow, ());
+        let escrow_b = env.env().register(Escrow, ());
+        let client_a = EscrowClient::new(env.env(), &escrow_a);
+        let client_b = EscrowClient::new(env.env(), &escrow_b);
+
+        env.env().mock_all_auths();
+        client_a.deposit(&token_addr, &buyer_a, &seller_a, &amount_a);
+        client_b.deposit(&token_addr, &buyer_b, &seller_b, &amount_b);
+
+        let sac = soroban_sdk::token::TokenClient::new(env.env(), &token_addr);
+        assert_eq!(sac.balance(&escrow_a), amount_a);
+        assert_eq!(sac.balance(&escrow_b), amount_b);
+
+        // Settle escrow A by release; escrow B must remain funded and unsettled.
+        let (_, events_a) = env.events_during(|| {
+            env.env().mock_all_auths();
+            client_a.release();
+        });
+        events_a
+            .from(&escrow_a)
+            .assert_emitted(symbol_short!("release"));
+        assert!(events_a.from(&escrow_b).is_empty());
+
+        assert!(client_a.is_settled());
+        assert!(!client_b.is_settled());
+        assert_eq!(sac.balance(&escrow_b), amount_b);
+        assert_eq!(sac.balance(&seller_a), amount_a);
+        assert_eq!(sac.balance(&escrow_a), 0);
+
+        // Now refund escrow B independently; A must be unaffected.
+        let (_, events_b) = env.events_during(|| {
+            env.env().mock_all_auths();
+            client_b.refund();
+        });
+        events_b
+            .from(&escrow_b)
+            .assert_emitted(symbol_short!("refund"));
+        assert!(events_b.from(&escrow_a).is_empty());
+
+        assert!(client_b.is_settled());
+        assert_eq!(sac.balance(&buyer_b), amount_b);
+        assert_eq!(sac.balance(&escrow_b), 0);
+
+        // Final per-party balances and total conservation across both escrows.
+        assert_eq!(sac.balance(&buyer_a), 0);
+        assert_eq!(sac.balance(&seller_a), amount_a);
+        assert_eq!(sac.balance(&buyer_b), amount_b);
+        assert_eq!(sac.balance(&seller_b), 0);
+
+        Conservation {
+            deposited: amount_a + amount_b,
+            withdrawn: amount_a,
+            refunded: amount_b,
+            remaining: 0,
+        }
+        .assert_holds();
     }
 }

@@ -59,6 +59,62 @@ fn validation_script_writes_a_structured_report() {
 }
 
 #[test]
+fn validation_script_supports_json_output_format() {
+    let script = read_repo_file(".github/scripts/run-validation.sh");
+    assert!(
+        script.contains("--format"),
+        "run-validation.sh must accept a --format option (issue #778)."
+    );
+    assert!(
+        script.contains("json"),
+        "run-validation.sh must support JSON output format (issue #778)."
+    );
+    assert!(
+        script.contains("output_format"),
+        "run-validation.sh must track the output format (issue #778)."
+    );
+}
+
+#[test]
+fn validation_script_honors_cargo_target_dir() {
+    let script = read_repo_file(".github/scripts/run-validation.sh");
+    assert!(
+        script.contains("CARGO_TARGET_DIR"),
+        "run-validation.sh must honor CARGO_TARGET_DIR environment variable (issue #777)."
+    );
+    assert!(
+        script.contains("target_dir"),
+        "run-validation.sh must resolve the target directory (issue #777)."
+    );
+}
+
+#[test]
+fn validation_script_validates_output_destination() {
+    let script = read_repo_file(".github/scripts/run-validation.sh");
+    assert!(
+        script.contains("output_dir"),
+        "run-validation.sh must validate the output directory before writing (issue #773)."
+    );
+    assert!(
+        script.contains("cannot write to output"),
+        "run-validation.sh must check write permissions (issue #773)."
+    );
+}
+
+#[test]
+fn validation_script_handles_skipped_checks() {
+    let script = read_repo_file(".github/scripts/run-validation.sh");
+    assert!(
+        script.contains("skipped_count"),
+        "run-validation.sh must track skipped checks (issue #775)."
+    );
+    assert!(
+        script.contains("one or more checks failed or were skipped"),
+        "run-validation.sh must report skipped checks in verdict (issue #775)."
+    );
+}
+
+#[test]
 fn validation_md_documents_the_second_report() {
     let validation = read_repo_file("VALIDATION.md");
     assert!(
