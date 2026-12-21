@@ -11,6 +11,7 @@ struct EntryPointSpec<'a> {
     // Optional per-cell error expectations. This lets callers assert the
     // contract returned the right authorization error, not merely any error.
     expected_errors: Vec<(Address, String)>,
+    expected_contract_errors: Vec<(Address, u32)>,
     invoke: InvokeFn<'a>,
 }
 
@@ -109,8 +110,15 @@ impl<'a> AuthMatrix<'a> {
                     .expected_errors
                     .iter()
                     .find(|(address, _)| address == &actor)
-                    .map(|(_, error)| error.as_str())
-                    .unwrap_or("");
+                    .map(|(_, error)| error.clone())
+                    .or_else(|| {
+                        entry
+                            .expected_contract_errors
+                            .iter()
+                            .find(|(address, _)| address == &actor)
+                            .map(|(_, code)| format!("contract error code {code}"))
+                    })
+                    .unwrap_or_default();
                 let actor_text = format!("{actor:?}");
                 let fields = [
                     entry.name.as_str(),
@@ -121,7 +129,7 @@ impl<'a> AuthMatrix<'a> {
                     } else {
                         "false"
                     },
-                    expected_error,
+                    expected_error.as_str(),
                 ];
                 csv.push_str(
                     &fields
@@ -156,6 +164,13 @@ impl<'a> AuthMatrix<'a> {
                     .iter()
                     .find(|(address, _)| address == actor)
                     .map(|(_, error)| error.clone());
+                let expected_error = expected_error.or_else(|| {
+                    entry
+                        .expected_contract_errors
+                        .iter()
+                        .find(|(address, _)| address == actor)
+                        .map(|(_, code)| format!("contract error code {code}"))
+                });
                 cells.push(PlannedCell {
                     entry_point: entry.name.clone(),
                     actor: actor.clone(),
@@ -202,6 +217,7 @@ impl<'a> AuthMatrix<'a> {
             name: name.to_string(),
             allowed: allowed.to_vec(),
             expected_errors: Vec::new(),
+            expected_contract_errors: Vec::new(),
             invoke: Box::new(invoke),
         });
         self
@@ -250,6 +266,31 @@ impl<'a> AuthMatrix<'a> {
             expected_errors: expected_errors
                 .iter()
                 .map(|(address, error)| (address.clone(), (*error).to_string()))
+                .collect(),
+            expected_contract_errors: Vec::new(),
+            invoke: Box::new(invoke),
+        });
+        self
+    }
+
+    /// Register an entry point with exact contract error-code expectations
+    /// for selected caller cells. Unlike text expectations, this only matches
+    /// a returned Soroban contract error with the exact code; host errors and
+    /// panics never satisfy it.
+    pub fn entry_point_with_expected_contract_errors(
+        mut self,
+        name: &str,
+        allowed: &[Address],
+        expected_errors: &[(Address, u32)],
+        invoke: impl Fn(&Address) -> Result<(), soroban_sdk::Error> + 'a,
+    ) -> Self {
+        self.entry_points.push(EntryPointSpec {
+            name: name.to_string(),
+            allowed: allowed.to_vec(),
+            expected_errors: Vec::new(),
+            expected_contract_errors: expected_errors
+                .iter()
+                .map(|(address, code)| (address.clone(), *code))
                 .collect(),
             invoke: Box::new(invoke),
         });
@@ -383,9 +424,15 @@ impl<'a> AuthMatrix<'a> {
                 // from an earlier cell (or from test setup) may leak into it.
                 self.reset_auth();
                 // A panic must not prevent later callers from being checked.
-                let observed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (ep.invoke)(addr)
-                })) {
+                let invocation =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ep.invoke)(addr)));
+                let observed_contract_error = match &invocation {
+                    Ok(Err(error)) if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) => {
+                        Some(error.get_code())
+                    }
+                    _ => None,
+                };
+                let observed = match invocation {
                     Ok(Ok(())) => CellOutcome::Succeeded,
                     Ok(Err(error)) => CellOutcome::Failed(format!("{error:?}")),
                     Err(payload) => CellOutcome::Panicked(panic_summary(payload.as_ref())),
@@ -398,10 +445,19 @@ impl<'a> AuthMatrix<'a> {
                     .iter()
                     .find(|(actor, _)| actor == addr)
                     .map(|(_, text)| text.clone());
+                let expected_contract_error = ep
+                    .expected_contract_errors
+                    .iter()
+                    .find(|(actor, _)| actor == addr)
+                    .map(|(_, code)| *code);
                 let matches = if allowed {
-                    observed.is_success() && expected_error.is_none()
+                    observed.is_success()
+                        && expected_error.is_none()
+                        && expected_contract_error.is_none()
                 } else {
                     !observed.is_success()
+                        && expected_contract_error
+                            .is_none_or(|expected| observed_contract_error == Some(expected))
                         && expected_error.as_deref().is_none_or(|expected| {
                             observed
                                 .error_text()
@@ -414,7 +470,9 @@ impl<'a> AuthMatrix<'a> {
                     caller: addr.clone(),
                     role: self.role_name(addr).to_string(),
                     allowed,
-                    expected_error,
+                    expected_error: expected_error.or_else(|| {
+                        expected_contract_error.map(|code| format!("contract error code {code}"))
+                    }),
                     observed,
                     matches,
                 });
@@ -1201,6 +1259,66 @@ mod tests {
                 },
             )
             .assert_enforced();
+    }
+
+    #[test]
+    fn expected_contract_errors_match_exact_codes_only() {
+        let env = TestEnv::new();
+        let allowed = env.address();
+        let code_one = env.address();
+        let code_ten = env.address();
+        let allowed_caller = allowed.clone();
+        let code_one_caller = code_one.clone();
+        AuthMatrix::new(&env)
+            .entry_point_with_expected_contract_errors(
+                "role_guard",
+                std::slice::from_ref(&allowed),
+                &[(code_one.clone(), 1), (code_ten.clone(), 10)],
+                move |caller| {
+                    if *caller == allowed_caller {
+                        Ok(())
+                    } else if *caller == code_one_caller {
+                        Err(soroban_sdk::Error::from_contract_error(1))
+                    } else {
+                        Err(soroban_sdk::Error::from_contract_error(10))
+                    }
+                },
+            )
+            .assert_enforced();
+    }
+
+    #[test]
+    fn expected_contract_error_does_not_match_host_error_or_panic_text() {
+        let env = TestEnv::new();
+        let allowed = env.address();
+        let host_error = env.address();
+        let panic = env.address();
+        let allowed_caller = allowed.clone();
+        let host_error_caller = host_error.clone();
+        let panic_caller = panic.clone();
+        let report = AuthMatrix::new(&env)
+            .entry_point_with_expected_contract_errors(
+                "role_guard",
+                std::slice::from_ref(&allowed),
+                &[(host_error.clone(), 1), (panic.clone(), 1)],
+                move |caller| {
+                    if *caller == allowed_caller {
+                        Ok(())
+                    } else if *caller == host_error_caller {
+                        Err(soroban_sdk::Error::from_type_and_code(
+                            soroban_sdk::xdr::ScErrorType::Auth,
+                            soroban_sdk::xdr::ScErrorCode::InvalidAction,
+                        ))
+                    } else if *caller == panic_caller {
+                        panic!("contract error code 1")
+                    } else {
+                        Err(soroban_sdk::Error::from_contract_error(1))
+                    }
+                },
+            )
+            .report();
+        assert!(!report.is_enforced());
+        assert_eq!(report.violations().len(), 2);
     }
 
     #[test]
