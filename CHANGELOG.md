@@ -28,6 +28,11 @@ section, so a merge can never land without a place to record the change.
 
 ## [Unreleased]
 
+### Fixed
+
+- `soroban-testkit coverage` no longer reports a missed `--fail-under` threshold when
+  `cargo llvm-cov` failed for another reason (for example a compile error).
+
 ### Added
 
 - `TestEnv::expire_contract_instance(&contract)` advances the ledger just past one

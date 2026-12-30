@@ -619,7 +619,7 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
     // Validate and load the baseline before any early return so that a
     // missing or malformed --baseline file is always reported, even when no
     // source files match the configured include/exclude filters (#753).
-    let mut baseline = if refresh_baseline_target.is_some() {
+    let _baseline: Vec<BaselineEntry> = if refresh_baseline_target.is_some() {
         Vec::new()
     } else {
         let mut loaded = load_baseline(&args.baseline)?;
@@ -6323,6 +6323,8 @@ mod tests {
         );
         assert!(validate_virtual_stdin_path(Path::new("../editor.rs")).is_err());
         assert!(validate_virtual_stdin_path(Path::new("/tmp/editor.rs")).is_err());
+    }
+
     // ---- #756: visible_width counts display cells, not code points ----
 
     #[test]
@@ -6423,7 +6425,8 @@ mod tests {
     #[test]
     fn render_text_colored_unwrapped_contains_ansi_codes() {
         let finding = sample_finding("src/lib.rs", 3, "missing-require-auth", "fn w needs auth");
-        let renderer = DiagnosticRenderer::new(&[finding]);
+        let findings = [finding];
+        let renderer = DiagnosticRenderer::new(&findings);
         let colored = renderer.render_text_colored_with_width(true, None);
         assert!(
             colored.contains("\x1b["),
@@ -6440,7 +6443,8 @@ mod tests {
         // With a very wide width, wrapping never fires: both paths must
         // produce the same visible content.
         let finding = sample_finding("src/lib.rs", 3, "missing-require-auth", "fn w needs auth");
-        let renderer = DiagnosticRenderer::new(&[finding]);
+        let findings = [finding];
+        let renderer = DiagnosticRenderer::new(&findings);
         let unwrapped = renderer.render_text_colored_with_width(true, None);
         let wrapped   = renderer.render_text_colored_with_width(true, Some(1000));
 

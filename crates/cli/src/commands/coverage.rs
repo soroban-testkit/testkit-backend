@@ -816,6 +816,38 @@ pub(crate) fn is_metadata_error(cargo_stderr: &str) -> bool {
         .any(|pat| lower.contains(&pat.to_ascii_lowercase()))
 }
 
+/// True when cargo stderr indicates compilation or test execution failed before
+/// a `--fail-under` threshold result could be reported.
+pub(crate) fn is_compile_or_test_failure(cargo_stderr: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "error: could not compile",
+        "could not compile",
+        "error[e",
+        "compilation failed",
+        "failed to compile",
+        "error: test failed",
+        "test result: failed",
+    ];
+    let lower = cargo_stderr.to_ascii_lowercase();
+    PATTERNS
+        .iter()
+        .any(|pat| lower.contains(&pat.to_ascii_lowercase()))
+}
+
+/// True when stderr contains a cargo-llvm-cov coverage summary (report reached).
+pub(crate) fn is_coverage_report_present(cargo_stderr: &str) -> bool {
+    const MARKERS: &[&str] = &["filename", "regions", "lines", "functions", "total"];
+    let lower = cargo_stderr.to_ascii_lowercase();
+    MARKERS
+        .iter()
+        .any(|pat| lower.contains(&pat.to_ascii_lowercase()))
+}
+
+fn should_attribute_fail_under_threshold(cargo_stderr: &str) -> bool {
+    !is_compile_or_test_failure(cargo_stderr)
+        && (cargo_stderr.trim().is_empty() || is_coverage_report_present(cargo_stderr))
+}
+
 fn identify_missing_coverage_dependency() -> String {
     format!(
         "cargo-llvm-cov is not installed or not found in PATH.\n\
@@ -854,10 +886,12 @@ fn coverage_failure_message(
     }
 
     if let Some(expected) = fail_under {
-        return format!(
-            "coverage run failed (cargo llvm-cov exited with {status}); \
-             line coverage failed to meet the required --fail-under threshold of {expected:.2}%"
-        );
+        if should_attribute_fail_under_threshold(cargo_stderr) {
+            return format!(
+                "coverage run failed (cargo llvm-cov exited with {status}); \
+                 line coverage failed to meet the required --fail-under threshold of {expected:.2}%"
+            );
+        }
     }
 
     if open_requested {
@@ -1657,6 +1691,53 @@ mod tests {
         ));
         assert!(!is_metadata_error("error: failed to compile test binary"));
         assert!(!is_metadata_error(""));
+    }
+
+    #[test]
+    fn coverage_failure_message_issue_622_compile_error_with_fail_under() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+
+        let status = std::process::ExitStatus::from_raw(256);
+        let stderr_compile = "\
+   Compiling broken v0.1.0 (/tmp/broken)
+error[E0308]: mismatched types
+ --> src/lib.rs:1:1
+  |
+1 | fn main() {}
+  | ^^^^^^^^^^ expected `()`, found `i32`
+  |
+error: could not compile `broken` (lib) due to 1 previous error
+";
+        let msg = coverage_failure_message(status, false, Some(90.0), stderr_compile);
+        assert!(
+            !msg.contains("--fail-under threshold"),
+            "compile failure must not be blamed on coverage threshold: {msg}"
+        );
+        assert!(
+            msg.contains("if no source files were instrumented")
+                || msg.contains("coverage run output above"),
+            "expected generic coverage failure guidance: {msg}"
+        );
+    }
+
+    #[test]
+    fn coverage_failure_message_issue_622_threshold_miss_with_fail_under() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+
+        let status = std::process::ExitStatus::from_raw(256);
+        let stderr_threshold = "\
+test tests::it_works ... ok
+
+Filename                      Regions    Missed Regions     Cover
+TOTAL                               10                 5    50.00%
+";
+        let msg = coverage_failure_message(status, false, Some(90.0), stderr_threshold);
+        assert!(
+            msg.contains("--fail-under threshold of 90.00%"),
+            "threshold miss should retain threshold-specific guidance: {msg}"
+        );
     }
 
     #[test]

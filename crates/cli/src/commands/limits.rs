@@ -259,17 +259,6 @@ impl ResourceBudget {
                     line_no + 1
                 )));
             };
-            if high.is_none()
-                && next.is_some()
-                && args.max_probes > 0
-                && probe_count >= args.max_probes
-            {
-                return Err(CliError(format!(
-                    "{function:?} reached --max-probes limit ({}) after {probe_count} probe(s); \
-                     highest verified {ramp} value is {last_ok}. raise --max-probes to continue",
-                    args.max_probes
-                )));
-            }
             match key.trim() {
                 "max_instructions" => {
                     max_instructions = Some(value.trim().parse::<u64>().map_err(|err| {
@@ -4871,8 +4860,10 @@ min_best=200
         // ramp index 0, co-ramp index 1, value 42
         let result = build_args(&env, &function_spec, 0, &[1], 42, &[]).unwrap();
         assert_eq!(result.len(), 2);
-        assert_eq!(result.get(0).unwrap().into_val(&env), 42u32);
-        assert_eq!(result.get(1).unwrap().into_val(&env), 42u32);
+        let first: u32 = result.get(0).unwrap().into_val(&env);
+        let second: u32 = result.get(1).unwrap().into_val(&env);
+        assert_eq!(first, 42u32);
+        assert_eq!(second, 42u32);
     }
 
     // ── #369: max-probes ─────────────────────────────────────────────────────

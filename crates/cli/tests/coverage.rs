@@ -325,3 +325,104 @@ fn json_format_arg_validation_guards_augmentation_path() {
         "expected fail-under range error before augmentation: {stderr2}"
     );
 }
+
+// ── Issue #622: compile failure must not be blamed on --fail-under ───────────
+//
+// End-to-end checks use a tiny temporary crate when `cargo llvm-cov` is on PATH.
+
+fn cargo_llvm_cov_available() -> bool {
+    Command::new("cargo")
+        .args(["llvm-cov", "--version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn write_broken_coverage_fixture(root: &Path) {
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "stk-cov-broken-fixture"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+pub fn broken() -> i32 {
+    "not an integer"
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn fail_under_with_compile_failure_does_not_blame_threshold() {
+    if !cargo_llvm_cov_available() {
+        eprintln!("skipping: cargo llvm-cov not installed");
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("stk-cov-622-compile-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    write_broken_coverage_fixture(&root);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-testkit"))
+        .args(["coverage", "--fail-under", "90", "--format", "text"])
+        .current_dir(&root)
+        .output()
+        .expect("coverage command");
+
+    std::fs::remove_dir_all(&root).ok();
+
+    assert!(
+        !output.status.success(),
+        "expected coverage run to fail on compile error"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("--fail-under threshold"),
+        "compile failure must not be attributed to --fail-under; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("could not compile") || stderr.contains("error[E"),
+        "compile cause should be visible in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn fail_under_threshold_miss_names_threshold_in_cli_error() {
+    if !cargo_llvm_cov_available() {
+        eprintln!("skipping: cargo llvm-cov not installed");
+        return;
+    }
+
+    let output = run(&[
+        "coverage",
+        "--fail-under",
+        "100",
+        "--format",
+        "text",
+        "--include",
+        "soroban-testkit-cli",
+    ]);
+
+    if output.status.success() {
+        eprintln!("skipping: package reached 100% line coverage under --fail-under 100");
+        return;
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--fail-under threshold")
+            || stderr.contains("below the required --fail-under"),
+        "threshold miss should surface threshold guidance; stderr:\n{stderr}"
+    );
+}
